@@ -216,3 +216,62 @@ fn ru_no_fonts_warning() {
     assert!(o.status.success(), "{stderr}");
     assert!(stderr.contains("no fonts with Cyrillic"), "{stderr}");
 }
+
+#[test]
+fn ru_footer_text() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", &pages_html(2, "Документ"));
+    let args = ["--footer-center", "Страница [page] из [toPage]"];
+    let texts = page_texts(&convert(dir.path(), &args, &input));
+    assert!(texts[0].contains("Страница 1 из 2"), "{}", texts[0]);
+    assert!(texts[1].contains("Страница 2 из 2"), "{}", texts[1]);
+}
+
+#[test]
+fn ru_header_html_no_meta() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let header = dir.path().join("header.html");
+    std::fs::write(
+        &header,
+        "<html><body><div>Протокол № 5 — ёлка <span class=\"page\"></span></div></body></html>",
+    )
+    .unwrap();
+    let input = write_html(dir.path(), "in.html", &pages_html(1, "T"));
+    let args = ["-T", "25mm", "--header-html", header.to_str().unwrap()];
+    let text = pdf_text(&convert(dir.path(), &args, &input));
+    assert!(text.contains("Протокол № 5 — ёлка 1"), "{text}");
+}
+
+#[test]
+fn ru_header_html_cp1251() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let header = dir.path().join("header.html");
+    let mut html = b"<html><body><div>".to_vec();
+    html.extend(cp1251(PANGRAM));
+    html.extend(b"</div></body></html>");
+    std::fs::write(&header, html).unwrap();
+    let input = dir.path().join("in.html");
+    let mut body = b"<html><body><p>".to_vec();
+    body.extend(cp1251("тело"));
+    body.extend(b"</p></body></html>");
+    std::fs::write(&input, body).unwrap();
+    let args = [
+        "-T",
+        "25mm",
+        "--encoding",
+        "windows-1251",
+        "--header-html",
+        header.to_str().unwrap(),
+    ];
+    let text = pdf_text(&convert(dir.path(), &args, &input));
+    assert!(text.contains(PANGRAM) && text.contains("тело"), "{text}");
+}

@@ -2393,6 +2393,7 @@ dependencies = [
  "cxx",
  "cxx-qt",
  "cxx-qt-build",
+ "encoding_rs",
  "libc",
  "pkg-config",
  "serde_json",

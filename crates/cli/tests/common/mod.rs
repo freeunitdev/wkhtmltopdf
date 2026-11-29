@@ -293,3 +293,43 @@ pub const RED_PNG: &[u8] = &[
     0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
+
+/// Number of images on each page (`pdfimages -list`).
+pub fn images_per_page(pdf: &Path) -> Vec<usize> {
+    let o = Command::new("pdfimages")
+        .arg("-list")
+        .arg(pdf)
+        .output()
+        .expect("pdfimages (poppler-utils) is required");
+    let pages = page_sizes(pdf).len();
+    let mut counts = vec![0; pages];
+    // Two header lines, then one line per image: "page num type ...".
+    for line in String::from_utf8_lossy(&o.stdout).lines().skip(2) {
+        if let Some(p) = line
+            .split_whitespace()
+            .next()
+            .and_then(|p| p.parse::<usize>().ok())
+        {
+            if (1..=pages).contains(&p) {
+                counts[p - 1] += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// HTML with `pages` A4 pages of text. Each page starts with "PAGE n".
+pub fn pages_html(pages: usize, title: &str) -> String {
+    let mut body = String::new();
+    for i in 1..=pages {
+        let brk = if i < pages {
+            "page-break-after:always"
+        } else {
+            ""
+        };
+        body.push_str(&format!("<p style=\"{brk}\">PAGE {i}</p>"));
+    }
+    format!(
+        "<html><head><meta charset=\"utf-8\"><title>{title}</title></head><body>{body}</body></html>"
+    )
+}

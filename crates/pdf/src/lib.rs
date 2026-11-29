@@ -109,6 +109,41 @@ impl PdfConverter {
         }
     }
 
+    /// Build the Chromium header and footer templates for one page object.
+    fn chrome_bands(
+        &self,
+        object: &PdfObject,
+    ) -> Result<(Option<String>, Option<String>), ConvertError> {
+        use wkhtmltopdf_core::header_footer::{template, Band, Edge, Margins};
+
+        let m = &self.global.margin;
+        let margins = Margins {
+            top: unit_real_to_mm(&m.top),
+            bottom: unit_real_to_mm(&m.bottom),
+            left: unit_real_to_mm(&m.left),
+            right: unit_real_to_mm(&m.right),
+        };
+        fn band(hf: &HeaderFooter) -> Band<'_> {
+            Band {
+                left: hf.left.as_deref(),
+                center: hf.center.as_deref(),
+                right: hf.right.as_deref(),
+                html: hf.html_url.as_deref(),
+                font_name: &hf.font_name,
+                font_size: hf.font_size,
+                line: hf.line,
+                spacing_mm: hf.spacing,
+            }
+        }
+        let encoding = object.web.default_encoding.as_deref();
+        let header = template(&band(&object.header), Edge::Header, margins, encoding);
+        let footer = template(&band(&object.footer), Edge::Footer, margins, encoding);
+        Ok((
+            header.map_err(ConvertError::Render)?,
+            footer.map_err(ConvertError::Render)?,
+        ))
+    }
+
     /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
         use wkhtmltopdf_core::{chrome_print_to_pdf, HtmlInput};
@@ -132,7 +167,12 @@ impl PdfConverter {
                 HtmlInput::File(page_src.into())
             };
 
-            let opts = self.chrome_options(object);
+            let (header_template, footer_template) = self.chrome_bands(object)?;
+            let opts = wkhtmltopdf_core::ChromePdfOptions {
+                header_template,
+                footer_template,
+                ..self.chrome_options(object)
+            };
             let pdf_bytes = chrome_print_to_pdf(&input, &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 

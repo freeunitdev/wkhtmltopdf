@@ -180,6 +180,10 @@ pub struct ChromePdfOptions {
     pub window_status: Option<String>,
     /// Encoding for local pages without a charset (`--encoding`).
     pub default_encoding: Option<String>,
+    /// Chromium header template (see [`crate::header_footer`]).
+    pub header_template: Option<String>,
+    /// Chromium footer template (see [`crate::header_footer`]).
+    pub footer_template: Option<String>,
     /// Total time limit for one conversion. When it expires, the
     /// Chromium process group is killed.
     pub timeout: Duration,
@@ -203,6 +207,8 @@ impl Default for ChromePdfOptions {
             print_media_type: false,
             window_status: None,
             default_encoding: None,
+            header_template: None,
+            footer_template: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -210,7 +216,9 @@ impl Default for ChromePdfOptions {
 
 /// Build the parameters of `Page.printToPDF`.
 pub fn print_to_pdf_params(opts: &ChromePdfOptions) -> Value {
-    json!({
+    use crate::header_footer::EMPTY_TEMPLATE;
+    let bands = opts.header_template.is_some() || opts.footer_template.is_some();
+    let mut params = json!({
         "paperWidth": opts.page_width_inches,
         "paperHeight": opts.page_height_inches,
         "landscape": opts.landscape,
@@ -219,12 +227,19 @@ pub fn print_to_pdf_params(opts: &ChromePdfOptions) -> Value {
         "marginLeft": opts.margin_left_inches,
         "marginRight": opts.margin_right_inches,
         "printBackground": opts.print_background,
-        "displayHeaderFooter": false,
+        "displayHeaderFooter": bands,
         "generateTaggedPDF": opts.generate_tagged_pdf,
         // CSS `@page { size }` wins over the switches, so templates that
         // already use CSS keep their page size.
         "preferCSSPageSize": true,
-    })
+    });
+    if bands {
+        // Without a template Chromium prints its own band (title, date),
+        // so a missing band gets an empty template.
+        params["headerTemplate"] = json!(opts.header_template.as_deref().unwrap_or(EMPTY_TEMPLATE));
+        params["footerTemplate"] = json!(opts.footer_template.as_deref().unwrap_or(EMPTY_TEMPLATE));
+    }
+    params
 }
 
 /// A running Chromium. Dropping it kills the whole process group.
@@ -539,6 +554,19 @@ mod tests {
         assert_eq!(p["generateTaggedPDF"], false);
         assert_eq!(p["preferCSSPageSize"], true);
         assert_eq!(p["displayHeaderFooter"], false);
+        assert!(p.get("headerTemplate").is_none());
+    }
+
+    #[test]
+    fn print_params_carry_bands() {
+        let opts = ChromePdfOptions {
+            footer_template: Some("<b>F</b>".into()),
+            ..ChromePdfOptions::default()
+        };
+        let p = print_to_pdf_params(&opts);
+        assert_eq!(p["displayHeaderFooter"], true);
+        assert_eq!(p["footerTemplate"], "<b>F</b>");
+        assert_eq!(p["headerTemplate"], "<span></span>");
     }
 
     #[test]

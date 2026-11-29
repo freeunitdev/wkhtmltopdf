@@ -9,6 +9,7 @@ pub mod renderer;
 pub mod cdp;
 pub mod charset;
 pub mod chrome;
+pub mod header_footer;
 pub mod webkit;
 pub use renderer::{HeadlessRenderer, HtmlInput, RenderError, RenderedPage, Renderer};
 pub use chrome::{ChromeRenderer, ChromePdfOptions, chrome_print_to_pdf};

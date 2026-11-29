@@ -238,3 +238,203 @@ fn missing_input_fails() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("ERR_FILE_NOT_FOUND"));
     assert_eq!(chromium_processes(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Headers and footers
+// ---------------------------------------------------------------------------
+
+/// Convert a document of `pages` pages and return the text of each page.
+fn band_pages(args: &[&str], pages: usize) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", &pages_html(pages, "Doc title"));
+    let texts = page_texts(&convert(dir.path(), args, &input));
+    assert_eq!(texts.len(), pages, "{texts:?}");
+    texts
+}
+
+#[test]
+fn footer_right_page_numbers() {
+    if !chrome_ready() {
+        return;
+    }
+    let texts = band_pages(&["--footer-right", "[page]/[toPage]"], 3);
+    for (i, t) in texts.iter().enumerate() {
+        assert!(t.contains(&format!("{}/3", i + 1)), "page {}: {t}", i + 1);
+    }
+}
+
+#[test]
+fn footer_topage_lowercase() {
+    if !chrome_ready() {
+        return;
+    }
+    let texts = band_pages(&["--footer-left", "[page] of [topage]"], 2);
+    assert!(texts[1].contains("2 of 2"), "{}", texts[1]);
+}
+
+#[test]
+fn footer_center_title_date() {
+    if !chrome_ready() {
+        return;
+    }
+    let texts = band_pages(&["--footer-center", "[title] [date]"], 1);
+    let line = texts[0]
+        .lines()
+        .find(|l| l.contains("Doc title"))
+        .unwrap_or_else(|| panic!("no title in {}", texts[0]));
+    let after = line.split("Doc title").nth(1).unwrap();
+    assert!(
+        after.chars().any(|c| c.is_ascii_digit()),
+        "no date in {line}"
+    );
+}
+
+#[test]
+fn footer_section_is_empty_with_warning() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", &pages_html(1, "T"));
+    let (o, pdf) = convert_raw(dir.path(), &["--footer-left", "S[section]E"], &input);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("[section] is not supported"));
+    assert!(pdf_text(&pdf).contains("SE"));
+}
+
+const SUBST_HEADER: &str = "<!DOCTYPE html><html><head><script>\
+    function subst() { var vars = {}; document.title = 'x'; }\
+    </script></head><body style=\"border:0;margin:0\" onload=\"subst()\">\
+    <table style=\"width:100%\"><tr><td><img src=\"qr.png\" width=\"40\" height=\"40\"></td>\
+    <td style=\"text-align:right\">HDR <span class=\"page\"></span> of <span class=\"topage\"></span></td>\
+    </tr></table></body></html>";
+
+/// Write the header file and a 1×1 image next to it.
+fn header_file(dir: &std::path::Path, html: &str) -> String {
+    std::fs::write(dir.join("qr.png"), RED_PNG).unwrap();
+    let path = dir.join("header.html");
+    std::fs::write(&path, html).unwrap();
+    format!("file://{}", path.display())
+}
+
+#[test]
+fn header_html_qr() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let header = header_file(dir.path(), SUBST_HEADER);
+    let input = write_html(dir.path(), "in.html", &pages_html(3, "T"));
+    let pdf = convert(
+        dir.path(),
+        &["-T", "25mm", "--header-html", &header],
+        &input,
+    );
+    assert_eq!(images_per_page(&pdf), vec![1, 1, 1]);
+}
+
+#[test]
+fn header_html_subst_removed() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let header = header_file(dir.path(), SUBST_HEADER);
+    let input = write_html(dir.path(), "in.html", &pages_html(3, "T"));
+    let (o, pdf) = convert_raw(
+        dir.path(),
+        &["-T", "25mm", "--header-html", &header],
+        &input,
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for (i, t) in page_texts(&pdf).iter().enumerate() {
+        assert!(
+            t.contains(&format!("HDR {} of 3", i + 1)),
+            "page {}: {t}",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn header_spacing() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let html = "<html><body style=\"margin:0\"><p style=\"margin:0\">BODYTOP</p></body></html>";
+    let input = write_html(dir.path(), "in.html", html);
+    let args = [
+        "-T",
+        "20mm",
+        "--header-left",
+        "HEADERTEXT",
+        "--header-spacing",
+        "5",
+    ];
+    let words = first_page_words(&convert(dir.path(), &args, &input));
+    let header = words.iter().find(|w| w.0 == "HEADERTEXT").unwrap();
+    let body = words.iter().find(|w| w.0 == "BODYTOP").unwrap();
+    // 5 mm = 14.2 pt; glyph boxes take about 1 pt of it.
+    assert!(body.2 - header.4 >= 13.0, "gap {}", body.2 - header.4);
+    // The band does not cover the body and stays inside the margin.
+    assert!(header.2 > 0.0 && header.4 < 56.7);
+}
+
+#[test]
+fn footer_sits_in_bottom_margin() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", BODY);
+    let args = ["-B", "20mm", "-L", "30mm", "--footer-left", "FOOTERTEXT"];
+    let words = first_page_words(&convert(dir.path(), &args, &input));
+    let footer = words.iter().find(|w| w.0 == "FOOTERTEXT").unwrap();
+    // The body ends at 842 - 56.7 = 785.2 pt.
+    assert!(
+        footer.2 > 783.0 && footer.4 < 842.0,
+        "footer y {}",
+        footer.2
+    );
+    assert!((footer.1 - 85.0).abs() < 2.0, "footer x {}", footer.1);
+}
+
+#[test]
+fn header_html_http_rejected() {
+    if !chrome_ready() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", BODY);
+    let (o, _) = convert_raw(dir.path(), &["--header-html", &url], &input);
+    assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("header-html: only local files"), "{stderr}");
+    assert!(listener.accept().is_err(), "the header URL was requested");
+    assert_eq!(chromium_processes(), 0);
+}
+
+#[test]
+fn header_html_style_applied() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let html = "<html><head><style>.hide{display:none}</style></head>\
+                <body><span class=\"hide\">HIDDENTEXT</span><span>VISIBLETEXT</span></body></html>";
+    let header = header_file(dir.path(), html);
+    let input = write_html(dir.path(), "in.html", BODY);
+    let text = pdf_text(&convert(
+        dir.path(),
+        &["-T", "20mm", "--header-html", &header],
+        &input,
+    ));
+    assert!(
+        text.contains("VISIBLETEXT") && !text.contains("HIDDENTEXT"),
+        "{text}"
+    );
+}
