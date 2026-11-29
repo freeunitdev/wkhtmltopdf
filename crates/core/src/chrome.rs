@@ -592,11 +592,28 @@ fn print_with_cdp<W: std::io::Write>(
     }
     let mut params = print_to_pdf_params(opts);
     params["scale"] = json!(scale);
-    let Some(n) = opts.numbering else {
-        return Ok(vec![print_page(cdp, params, s)?]);
+    match opts.numbering {
+        None => Ok(vec![print_page(cdp, params, s)?]),
+        Some(n) => print_numbered(&params, n, |p| print_page(cdp, p, s)),
+    }
+}
+
+/// Chromium numbers the pages of one print job. For a document built from
+/// several inputs, print each page with fixed numbers. The page count comes
+/// from the first render. If the second render has a different count, the
+/// numbers are wrong or pages are lost, so this is an error.
+fn print_numbered(
+    params: &Value,
+    n: PageNumbering,
+    mut print: impl FnMut(Value) -> Result<Vec<u8>, CdpError>,
+) -> Result<Vec<Vec<u8>>, CdpError> {
+    let changed = |detail: String| {
+        CdpError::Protocol(format!(
+            "page count changed between two renders of the same input \
+             (first render: {} pages): {detail}",
+            n.pages
+        ))
     };
-    // Chromium numbers the pages of one print job. For a document built
-    // from several inputs, print each page with fixed numbers.
     let mut pages = Vec::with_capacity(n.pages as usize);
     for k in 0..n.pages {
         let mut p = params.clone();
@@ -606,9 +623,20 @@ fn print_with_cdp<W: std::io::Write>(
                 p[key] = json!(fill_page_vars(t, n.first + k, n.total));
             }
         }
-        pages.push(print_page(cdp, p, s)?);
+        let page = print(p).map_err(|e| match e {
+            CdpError::Command { message, .. } => changed(message),
+            e => e,
+        })?;
+        pages.push(page);
     }
-    Ok(pages)
+    // Page n.pages + 1 must not exist.
+    let mut probe = params.clone();
+    probe["pageRanges"] = json!((n.pages + 1).to_string());
+    match print(probe) {
+        Ok(_) => Err(changed(format!("page {} exists", n.pages + 1))),
+        Err(CdpError::Command { .. }) => Ok(pages),
+        Err(e) => Err(e),
+    }
 }
 
 fn print_page<W: std::io::Write>(
@@ -892,6 +920,62 @@ mod tests {
         let result = find_chrome();
         std::env::remove_var("CHROME_PATH");
         assert!(result.is_err());
+    }
+
+    /// A fake `Page.printToPDF` for a document with `count` pages.
+    fn fake_print(
+        count: u32,
+        calls: &mut Vec<String>,
+    ) -> impl FnMut(Value) -> Result<Vec<u8>, CdpError> + '_ {
+        move |p| {
+            let range = p["pageRanges"].as_str().unwrap().to_string();
+            calls.push(range.clone());
+            if range.parse::<u32>().unwrap() > count {
+                return Err(CdpError::Command {
+                    method: "Page.printToPDF".into(),
+                    message: "Page range exceeds page count".into(),
+                });
+            }
+            Ok(range.into_bytes())
+        }
+    }
+
+    #[test]
+    fn numbered_print_accepts_same_page_count() {
+        let n = PageNumbering {
+            first: 3,
+            total: 9,
+            pages: 2,
+        };
+        let mut calls = Vec::new();
+        let pages = print_numbered(&json!({}), n, fake_print(2, &mut calls)).unwrap();
+        assert_eq!(pages, vec![b"1".to_vec(), b"2".to_vec()]);
+        assert_eq!(calls, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn numbered_print_rejects_more_pages() {
+        let n = PageNumbering {
+            first: 1,
+            total: 2,
+            pages: 2,
+        };
+        let mut calls = Vec::new();
+        let err = print_numbered(&json!({}), n, fake_print(3, &mut calls)).unwrap_err();
+        assert!(err.to_string().contains("page count changed"), "{err}");
+    }
+
+    #[test]
+    fn numbered_print_rejects_fewer_pages() {
+        let n = PageNumbering {
+            first: 1,
+            total: 3,
+            pages: 3,
+        };
+        let mut calls = Vec::new();
+        let err = print_numbered(&json!({}), n, fake_print(2, &mut calls)).unwrap_err();
+        assert!(err.to_string().contains("page count changed"), "{err}");
+        assert_eq!(calls, ["1", "2", "3"]);
     }
 
     #[test]

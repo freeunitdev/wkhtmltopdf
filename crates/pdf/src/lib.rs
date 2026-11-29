@@ -1092,7 +1092,7 @@ pub fn extract_headings(html: &str, max_depth: u32) -> Vec<HeadingEntry> {
                 if matches!(
                     after,
                     Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | None
-                ) && best.map_or(true, |(bp, _)| abs < bp)
+                ) && best.is_none_or(|(bp, _)| abs < bp)
                 {
                     best = Some((abs, idx));
                 }

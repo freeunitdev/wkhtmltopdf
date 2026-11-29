@@ -11,6 +11,8 @@ use clap::Parser;
 #[command(
     name = "wkhtmltopdf",
     version,
+    // wkhtmltopdf 0.12 accepts a repeated option and uses the last value.
+    args_override_self = true,
     about = "Convert HTML to PDF using Webkit",
     long_about = "Converts one or more HTML pages into a PDF document.\n\
                   \n\
@@ -1199,6 +1201,46 @@ mod tests {
         let cli = parse(&["wkhtmltopdf", "a.html", "b.html", "out.pdf"]);
         assert_eq!(cli.inputs_and_output.len(), 3);
         assert_eq!(cli.inputs_and_output.last().unwrap(), "out.pdf");
+    }
+
+    #[test]
+    fn repeated_option_uses_last_value() {
+        let cli = parse(&[
+            "wkhtmltopdf",
+            "--footer-right",
+            "[page]/[toPage]",
+            "--zoom",
+            "0.9",
+            "--footer-right",
+            "[page] / [toPage]",
+            "--zoom",
+            "0.82",
+            "in.html",
+            "out.pdf",
+        ]);
+        assert_eq!(cli.footer_right.as_deref(), Some("[page] / [toPage]"));
+        assert_eq!(cli.zoom, Some(0.82));
+    }
+
+    #[test]
+    fn repeated_list_options_keep_all_values() {
+        let cli = parse(&[
+            "wkhtmltopdf",
+            "--cookie",
+            "a",
+            "1",
+            "--cookie",
+            "b",
+            "2",
+            "--allow",
+            "/x",
+            "--allow",
+            "/y",
+            "in.html",
+            "out.pdf",
+        ]);
+        assert_eq!(cli.cookie, vec!["a", "1", "b", "2"]);
+        assert_eq!(cli.allow, vec!["/x", "/y"]);
     }
 
     #[test]

@@ -191,7 +191,10 @@ fn escape(s: &str) -> String {
 /// a remote band is a server-side request forgery risk.
 pub fn local_path(src: &str) -> Result<PathBuf, String> {
     if let Some(rest) = src.strip_prefix("file://") {
-        return Ok(PathBuf::from(percent_decode(rest)));
+        // A URL can carry `?query` and `#fragment`. They are not part of
+        // the file name. A plain path keeps `?` and `#`.
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        return Ok(PathBuf::from(percent_decode(&rest[..end])));
     }
     let scheme = src.split_once(':').map(|(s, _)| s).unwrap_or("");
     let is_scheme = scheme.len() > 1
@@ -649,6 +652,18 @@ mod tests {
         assert_eq!(
             local_path("file:///tmp/%D0%B0%20b.html").unwrap(),
             PathBuf::from("/tmp/а b.html")
+        );
+        assert_eq!(
+            local_path("file:///tmp/h.html?page=1#top").unwrap(),
+            PathBuf::from("/tmp/h.html")
+        );
+        assert_eq!(
+            local_path("file:///tmp/a%23b.html#x").unwrap(),
+            PathBuf::from("/tmp/a#b.html")
+        );
+        assert_eq!(
+            local_path("/tmp/a#b?.html").unwrap(),
+            PathBuf::from("/tmp/a#b?.html")
         );
     }
 

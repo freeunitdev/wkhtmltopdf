@@ -609,7 +609,7 @@ fn encoding_keeps_anchor_links_inside() {
                     .get(b"A")
                     .ok()
                     .and_then(|a| a.as_dict().ok())
-                    .map_or(false, |a| a.has(b"URI"));
+                    .is_some_and(|a| a.has(b"URI"));
                 external += uri as usize;
             }
         }

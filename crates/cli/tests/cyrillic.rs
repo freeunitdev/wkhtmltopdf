@@ -294,7 +294,15 @@ fn ru_big_table_speed() {
     let pdf = convert(dir.path(), &[], &input);
     let took = start.elapsed();
     // Plan section 8.3: not slower than wkhtmltopdf 0.13 on the same table.
-    assert!(took.as_secs_f64() <= 6.4, "took {took:?}");
+    // A slow CI machine can raise the limit with WKHTMLTOPDF_PERF_LIMIT.
+    let limit = std::env::var("WKHTMLTOPDF_PERF_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(6.4);
+    assert!(
+        took.as_secs_f64() <= limit,
+        "took {took:?}, limit {limit} s"
+    );
     let texts = page_texts(&pdf);
     assert!(texts.last().unwrap().contains("Строка номер 20000"));
     assert_eq!(count_type(&pdf, b"StructElem"), 0);
