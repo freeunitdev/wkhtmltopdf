@@ -1,5 +1,5 @@
 Name:
-  wkhtmltopdf 0.12.6 (with patched qt)
+  wkhtmltopdf 0.12.7 (with patched qt)
 
 Synopsis:
   wkhtmltopdf [GLOBAL OPTION]... [OBJECT]... <output file>
@@ -64,8 +64,8 @@ Global Options:
       --image-quality <integer>       When jpeg compressing images use this
                                       quality (default 94)
       --license                       Output license information and exit
-      --log-level <level>             Set log level to: none, error, warn or
-                                      info (default info)
+      --log-level <level>             Set log level to: none, error, warn, info
+                                      or debug (default info)
   -l, --lowquality                    Generates lower quality pdf/ps. Useful to
                                       shrink the result document space
       --manpage                       Output program man page
@@ -119,14 +119,14 @@ Page Options:
                                       --custom-header for each resource request.
       --no-custom-header-propagation  Do not add HTTP headers specified by
                                       --custom-header for each resource request.
-      --debug-javascript              Show javascript debugging output
-      --no-debug-javascript           Do not show javascript debugging output
+      --debug-javascript              Show javascript console output
+      --no-debug-javascript           Do not show javascript console output
                                       (default)
       --default-header                Add a default header, with the name of the
                                       page to the left, and the page number to
                                       the right, this is short for:
-                                      --header-left='[webpage]'
-                                      --header-right='[page]/[toPage]' --top 2cm
+                                      --header-left '[webpage]' --header-right
+                                      '[page]/[toPage]' --margin-top 2cm
                                       --header-line
       --encoding <encoding>           Set the default text encoding, for input
       --disable-external-links        Do not make links to remote web pages
@@ -308,7 +308,7 @@ Footers And Headers:
   
   As an example specifying --header-right "Page [page] of [topage]", will result
   in the text "Page x of y" where x is the number of the current page and y is
-  the number of the last page, to appear in the upper left corner in the
+  the number of the last page, to appear in the upper right corner in the
   document.
 
   Headers and footers can also be supplied with HTML documents. As an example
@@ -354,11 +354,11 @@ Footers And Headers:
 Outlines:
   Wkhtmltopdf with patched qt has support for PDF outlines also known as book
   marks, this can be enabled by specifying the --outline switch. The outlines
-  are generated based on the <h?> tags, for a in-depth description of how this
+  are generated based on the <h?> tags, for an in-depth description of how this
   is done see the Table Of Contents section. 
 
-  The outline tree can sometimes be very deep, if the <h?> tags where spread to
-  generous in the HTML document.  The --outline-depth switch can be used to
+  The outline tree can sometimes be very deep, if the <h?> tags are spread too
+  generously in the HTML document.  The --outline-depth switch can be used to
   bound this.
 
 Table Of Contents:
@@ -384,9 +384,9 @@ Table Of Contents:
   sheet to stdout. This is a good start for writing your own style sheet
 
   wkhtmltopdf --dump-default-toc-xsl
-  The XML document is in the namespace "http://wkhtmltopdf.org/outline" it has a
-  root node called "outline" which contains a number of "item" nodes. An item
-  can contain any number of item. These are the outline subsections to the
+  The XML document is in the namespace "http://wkhtmltopdf.org/outline", it has
+  a root node called "outline" which contains a number of "item" nodes. An item
+  can contain any number of items. These are the outline subsections to the
   section the item represents. A item node has the following attributes:
 
  * "title" the name of the section.

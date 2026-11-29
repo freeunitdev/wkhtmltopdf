@@ -2,6 +2,11 @@
 layout: default
 ---
 
+> **Note:** The original maintainer wrote this page in 2020. The original
+> project is now archived. This fork keeps the C++ version alive with
+> small fixes (version 0.12.7, Debian 13 builds). New work goes to the
+> Rust rewrite in [freeunitdev/wkhtmltopdf](https://github.com/freeunitdev/wkhtmltopdf).
+
 If you want the **TL;DR** version, you can skip to the [summary](#summary)
 and [recommendations](#recommendations).
 

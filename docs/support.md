@@ -12,8 +12,9 @@ When reporting an issues, please include the following information:
 
 # Support
 
-Need help? Try the [mailing list](http://groups.google.com/group/wkhtmltopdf-general).
+This repository has no issue tracker. Report issues in
+[freeunitdev/wkhtmltopdf](https://github.com/freeunitdev/wkhtmltopdf/issues).
+Write in the title that the issue is about the legacy C++ version 0.12.7.
 
-Got an issue? Report it over at [GitHub](https://github.com/wkhtmltopdf/wkhtmltopdf/issues).
-
-Follow [@wkhtmltopdf](https://twitter.com/wkhtmltopdf) on Twitter to receive news/updates.
+The original project ([wkhtmltopdf/wkhtmltopdf](https://github.com/wkhtmltopdf/wkhtmltopdf))
+is archived. It does not accept new issues.
