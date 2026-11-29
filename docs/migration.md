@@ -46,10 +46,9 @@ WebKitGTK. Thus the Linux release binaries can be without the `webkit` engine.
 
 ### Options
 
-The `chrome` engine runs `chromium --print-to-pdf`. This command has no
-parameters for the paper, the margins, the scale, or the headers and footers.
-The work to send these options through the Chrome DevTools Protocol
-(`Page.printToPDF`) is in progress.
+The `chrome` engine drives Chromium through the Chrome DevTools Protocol
+(`Page.printToPDF`). The tests in `crates/cli/tests/cli_keys.rs` and
+`crates/cli/tests/cyrillic.rs` cover the options below.
 
 The `webkit` engine sends the paper size, the margins, and the JavaScript
 delay to WebKitGTK. No automatic test covers these options yet.
@@ -57,15 +56,16 @@ delay to WebKitGTK. No automatic test covers these options yet.
 | Option | `webkit` engine in 0.14.0 | `chrome` engine in 0.14.0 |
 |---|---|---|
 | URL and local file input | ✅ applied | ✅ applied |
-| `--javascript-delay` | ⚠️ applied, no test | ⚠️ applied as `--virtual-time-budget` (virtual time, not a wall-clock delay) |
-| `-s`, `--page-size`, `--page-width`, `--page-height` | ⚠️ applied, no test | ❌ ignored, the PDF is always Letter |
-| `-O`, `--orientation` | ⚠️ applied, no test | ❌ ignored, the PDF is always portrait |
-| `-T`, `-B`, `-L`, `-R` (margins) | ⚠️ applied, no test | ❌ ignored, the margins are approximately 10 mm |
-| `--zoom` | ❌ ignored | ❌ ignored |
-| `--header-*`, `--footer-*`, `--header-html`, `--footer-html` | ❌ ignored | ❌ ignored, no headers and footers |
-| `--encoding` | ❌ ignored | ❌ ignored. A file without `<meta charset>` is read as `windows-1252` |
-| `--no-background` | ❌ ignored, backgrounds are always printed | ❌ ignored |
-| `--print-media-type`, `--grayscale` | ❌ ignored | ❌ ignored |
+| `--javascript-delay`, `--window-status` | ⚠️ applied, no test | ✅ applied |
+| `-s`, `--page-size`, `--page-width`, `--page-height` | ⚠️ applied, no test | ✅ applied, the default is A4. CSS `@page { size }` wins |
+| `-O`, `--orientation` | ⚠️ applied, no test | ✅ applied |
+| `-T`, `-B`, `-L`, `-R` (margins) | ⚠️ applied, no test | ✅ applied |
+| `--zoom`, `--disable-smart-shrinking` | ❌ ignored | ✅ applied, scale from 0.1 to 2 |
+| `--header-*`, `--footer-*`, `--header-html`, `--footer-html` | ❌ ignored | ✅ applied. `[section]` is empty. `--header-html` accepts only local files |
+| `--encoding` | ❌ ignored | ✅ applied to a file without `<meta charset>` |
+| `--no-background` | ❌ ignored, backgrounds are always printed | ✅ applied |
+| `--print-media-type` | ❌ ignored | ✅ applied. Without it, the page uses the `screen` media type |
+| `--grayscale` | ❌ ignored | ❌ ignored |
 | `toc`, `--outline` | ❌ ignored | ❌ ignored |
 | `--cookie`, `--custom-header`, `--username`, `--password`, `--post` | ❌ ignored | ❌ ignored |
 | `--disable-javascript` | ❌ ignored | ❌ ignored, JavaScript always runs |
@@ -130,7 +130,7 @@ of them yet.  See [Current status](#current-status).
 ```bash
 # Default engine (webkit). It ignores the header:
 wkhtmltopdf --margin-top 20mm --header-left "[title]" page.html output.pdf
-# chrome engine. It ignores the margin and the header:
+# chrome engine. It applies the margin and the header:
 wkhtmltopdf --backend chrome --margin-top 20mm --header-left "[title]" page.html output.pdf
 wkhtmltoimage --backend chrome https://example.com screenshot.png
 ```
@@ -192,10 +192,10 @@ Applications that `dlopen` or dynamically link `libwkhtmltox.so`
 |---|---|
 | **Rendering engine** | Qt WebKit → WebKitGTK (`webkit`), headless Chromium (`chrome`), or pure Rust (`printpdf`).  Visual output can differ for some pages. |
 | **Options** | All options are accepted, but most of them are not applied.  See [Current status](#current-status). |
-| **`--window-status`** | Accepted for compatibility, but ignored.  Use `--javascript-delay` instead. |
+| **`--window-status`** | Applied by the `chrome` engine.  Ignored by the `webkit` engine. |
 | **DPI** | The default DPI is 96.  Use `--dpi` to change it for image capture. |
 | **Font rendering** | The system fonts are used.  Qt's bundled fonts are not included. |
-| **Smart shrinking** | The `webkit` and `chrome` engines do not shrink wide pages.  A document can have more pages than in 0.12. |
+| **Smart shrinking** | The `chrome` engine shrinks pages as 0.12 does.  It also shrinks too-wide content with `--disable-smart-shrinking`.  The `webkit` engine does not shrink pages. |
 
 ### Removed features
 
@@ -219,8 +219,9 @@ Some pages render differently:
   properties, `@container`) that Qt WebKit does not support.
 * **Font stack**: install the fonts that your pages use on the host system.
   The Qt build had bundled fonts.
-* **`print` media queries**: Chromium applies `@media print` rules.
-  wkhtmltopdf 0.12 used the `screen` media type.
+* **`print` media queries**: the `chrome` engine uses the `screen` media
+  type, as wkhtmltopdf 0.12 does.  Use `--print-media-type` to apply
+  `@media print` rules.
 * **`page-break-inside: avoid`**: Chromium applies it.  The Qt WebKit patch
   for this feature is not necessary.
 * **Repeated `<thead>`**: Chromium repeats the table header on each page.

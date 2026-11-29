@@ -4,6 +4,9 @@ v0.14.0 (unreleased)
 
 ### Breaking changes
 * The minimum supported Rust version (MSRV) is 1.100.
+* The `chrome` engine applies the page switches.  The default page is A4
+  portrait (it was Letter).  The page uses the `screen` media type, as in
+  0.12.  Use `--print-media-type` for `@media print` rules.
 * The legacy C++ sources (`src/`, `wkhtmltopdf.pro`, `common.pri`) and the
   `qt` submodule are removed.  They are in
   [freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy).
@@ -12,6 +15,31 @@ v0.14.0 (unreleased)
 * The release has `.deb` packages only for the two latest Ubuntu LTS
   releases (24.04 and 26.04).  The Ubuntu 22.04 and 25.04 packages are
   removed.  The Linux binaries are built on Ubuntu 24.04.
+
+### `chrome` engine
+* Chromium is driven through the DevTools protocol over a pipe
+  (`--remote-debugging-pipe`, `Page.printToPDF`).  The engine no longer
+  runs `chromium --print-to-pdf`.
+* These switches are applied: `-s`, `--page-size`, `--page-width`,
+  `--page-height`, `-O`, `-T`, `-B`, `-L`, `-R`, `--no-background`,
+  `--print-media-type`, `--javascript-delay` (wall-clock delay),
+  `--window-status`, `--encoding`, `--zoom`,
+  `--disable-smart-shrinking`.
+* Text headers and footers (`--header-left` and others, `--header-line`,
+  `--header-spacing`, `--header-font-*`) and `--header-html` /
+  `--footer-html` are printed through Chromium templates.  The variables
+  `[page]`, `[topage]`, `[title]`, `[doctitle]`, `[webpage]`, `[date]`,
+  `[isodate]`, `[time]` and `[frompage]` are replaced.  `[section]` and
+  `[subsection]` are empty, with a warning.
+* `--header-html` and `--footer-html` accept only local files.  Scripts
+  are removed and local images are embedded.
+* Smart shrinking follows Qt WebKit (factor 1.25 to 2.0).  Text and table
+  pages have the same page count as wkhtmltopdf 0.12.  Chromium also
+  shrinks too-wide content with `--disable-smart-shrinking`.
+* PDF files have no structure tags (`generateTaggedPDF: false`).  CSS
+  `@page { size }` wins over the page switches.
+* A warning is printed if no font with Cyrillic glyphs is installed.
+* Several input files are merged into one valid page tree.
 
 ### Changes
 * Crates updated for RustSec advisories (`lopdf` 0.42).
