@@ -2,7 +2,8 @@
 //!
 //! This crate implements the `Converter` trait from `wkhtmltopdf-core` to
 //! produce PDF documents from HTML sources, mirroring the role of
-//! `PdfConverter` in the C++ codebase.
+//! `PdfConverter` in the legacy C++ version
+//! ([freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy)).
 //!
 //! HTML content is fetched from each [`PdfObject`]'s `page` field (either a
 //! local file path or an HTTP/HTTPS URL) and rendered to PDF pages using
