@@ -2373,7 +2373,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wkhtmltopdf-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "clap",
  "wkhtmltopdf-core",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cc",
  "cxx",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-diff"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "image",
  "lopdf 0.42.0",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-image"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "image",
  "thiserror 2.0.21",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-pdf"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "lopdf 0.42.0",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-settings"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltopdf-tests"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "image",
  "serde_json",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "wkhtmltox"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "wkhtmltopdf-core",
  "wkhtmltopdf-image",

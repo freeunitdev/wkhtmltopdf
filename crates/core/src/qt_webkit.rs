@@ -10,7 +10,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! wkhtmltopdf-core = { version = "0.13", features = ["qt-webkit"] }
+//! wkhtmltopdf-core = { version = "0.14", features = ["qt-webkit"] }
 //! ```
 //!
 //! Qt 5.6+ or Qt 6 with the `WebEngineWidgets` module (plus `cmake`) must be

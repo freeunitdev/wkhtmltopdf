@@ -12,4 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
+# Keep equal to the VERSION file.  The `version_file` test checks it.
+version = "0.14.0"
+rust-version = "1.100"
 license = "LGPL-3.0"

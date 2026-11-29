@@ -42,7 +42,7 @@ use wkhtmltopdf_settings::{
 // Library version
 // ---------------------------------------------------------------------------
 
-const VERSION: &[u8] = b"0.12.6\0";
+const VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 // ---------------------------------------------------------------------------
 // PDF opaque types
@@ -1667,7 +1667,7 @@ mod tests {
             let v = wkhtmltopdf_version();
             assert!(!v.is_null());
             let s = CStr::from_ptr(v).to_str().unwrap();
-            assert!(!s.is_empty());
+            assert_eq!(s, env!("CARGO_PKG_VERSION"));
         }
     }
 
