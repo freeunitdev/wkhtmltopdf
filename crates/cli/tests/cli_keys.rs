@@ -505,3 +505,50 @@ fn smart_shrinking_fits_wide_page() {
     // The right margin starts at 595.3 - 28.3 = 567 pt.
     assert!(right.3 <= 568.0, "right edge at {}", right.3);
 }
+
+#[test]
+fn multiple_inputs() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_html(
+        dir.path(),
+        "a.html",
+        &pages_html(2, "A").replace("PAGE", "ALPHA"),
+    );
+    let b = write_html(
+        dir.path(),
+        "b.html",
+        &pages_html(3, "B").replace("PAGE", "BETA"),
+    );
+    let out = dir.path().join("out.pdf");
+    let o = run(&[
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let texts: Vec<String> = page_texts(&out)
+        .iter()
+        .map(|t| t.trim().to_string())
+        .collect();
+    assert_eq!(texts, ["ALPHA 1", "ALPHA 2", "BETA 1", "BETA 2", "BETA 3"]);
+    let doc = load(&out);
+    let root = doc
+        .catalog()
+        .unwrap()
+        .get(b"Pages")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let count = doc.get_dictionary(root).unwrap().get(b"Count").unwrap();
+    assert_eq!(count.as_i64().unwrap(), 5);
+    assert_eq!(count_type(&out, b"Pages"), 1);
+    for (w, h) in page_sizes(&out) {
+        assert!(
+            (w - 595.0).abs() < 2.0 && (h - 842.0).abs() < 2.0,
+            "{w}x{h}"
+        );
+    }
+}

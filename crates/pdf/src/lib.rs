@@ -192,35 +192,67 @@ impl PdfConverter {
             return Ok(pdf_parts.into_iter().next().unwrap());
         }
 
-        // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0]).map_err(|e| {
-            ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-        })?;
+        merge_pdfs(&pdf_parts).map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))
+    }
+}
 
-        for part in &pdf_parts[1..] {
-            let other = lopdf::Document::load_mem(part).map_err(|e| {
-                ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-            })?;
-            // Merge pages from `other` into `base_doc`.
-            let other_pages: Vec<lopdf::ObjectId> = other
-                .page_iter()
-                .collect();
-            for &page_id in &other_pages {
-                if let Ok(page_obj) = other.get_object(page_id) {
-                    base_doc.add_object(page_obj.clone());
+/// Join several PDF files into one, in order.
+///
+/// The objects of each next file get new numbers after the objects of the
+/// first file. Its pages move into the page tree of the first file. The
+/// catalog and the page tree of the next files are then unreferenced and
+/// removed.
+fn merge_pdfs(parts: &[Vec<u8>]) -> Result<Vec<u8>, lopdf::Error> {
+    use lopdf::{Dictionary, Document, Object};
+
+    /// Attributes that a page can inherit from its page tree node.
+    const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+    let mut base = Document::load_mem(&parts[0])?;
+    let root_pages = base.catalog()?.get(b"Pages")?.as_reference()?;
+
+    for part in &parts[1..] {
+        let mut other = Document::load_mem(part)?;
+        other.renumber_objects_with(base.max_id + 1);
+        let page_ids: Vec<lopdf::ObjectId> = other.get_pages().into_values().collect();
+
+        // Copy inherited attributes to the page before it gets a new parent.
+        let mut pages: Vec<(lopdf::ObjectId, Dictionary)> = Vec::new();
+        for id in page_ids {
+            let mut page = other.get_dictionary(id)?.clone();
+            let mut parent = page.get(b"Parent").and_then(Object::as_reference).ok();
+            while let Some(pid) = parent {
+                let node = other.get_dictionary(pid)?;
+                for key in INHERITED {
+                    if !page.has(key) {
+                        if let Ok(v) = node.get(key) {
+                            page.set(key, v.clone());
+                        }
+                    }
                 }
+                parent = node.get(b"Parent").and_then(Object::as_reference).ok();
             }
+            page.set("Parent", Object::Reference(root_pages));
+            pages.push((id, page));
         }
 
-        let mut buf: Vec<u8> = Vec::new();
-        base_doc
-            .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| {
-                ConvertError::Render(format!("failed to save merged Chrome PDF: {e}"))
-            })?;
-
-        Ok(buf)
+        base.max_id = other.max_id;
+        base.objects.extend(other.objects);
+        let tree = base.get_dictionary_mut(root_pages)?;
+        let mut kids = tree.get(b"Kids")?.as_array()?.clone();
+        let count = tree.get(b"Count")?.as_i64()? + pages.len() as i64;
+        kids.extend(pages.iter().map(|(id, _)| Object::Reference(*id)));
+        tree.set("Kids", kids);
+        tree.set("Count", count);
+        for (id, page) in pages {
+            base.objects.insert(id, Object::Dictionary(page));
+        }
     }
+
+    base.prune_objects();
+    let mut buf = Vec::new();
+    base.save_to(&mut buf)?;
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1460,86 @@ fn escape_xml_attr(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PDF with `n` pages; page `i` shows the text `P<i>` and inherits
+    /// its MediaBox from the page tree.
+    fn small_pdf(prefix: &str, n: usize) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let mut kids = Vec::new();
+        for i in 1..=n {
+            let text = format!("BT /F1 24 Tf 50 700 Td ({prefix}{i}) Tj ET");
+            let content = doc.add_object(Stream::new(dictionary! {}, text.into_bytes()));
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            kids.push(Object::Reference(page));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => n as i64,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn merge_pdfs_keeps_all_pages_in_order() {
+        let merged = merge_pdfs(&[small_pdf("A", 2), small_pdf("B", 3)]).unwrap();
+        let doc = lopdf::Document::load_mem(&merged).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 5);
+        let texts: Vec<String> = pages
+            .keys()
+            .map(|n| doc.extract_text(&[*n]).unwrap().trim().to_string())
+            .collect();
+        assert_eq!(texts, ["A1", "A2", "B1", "B2", "B3"]);
+        // The pages of the second file keep the inherited MediaBox.
+        for id in pages.values() {
+            let mb = doc
+                .get_dictionary(*id)
+                .unwrap()
+                .get(b"MediaBox")
+                .ok()
+                .cloned();
+            let mb = mb.or_else(|| {
+                let parent = doc.get_dictionary(*id).unwrap().get(b"Parent").unwrap();
+                let parent = doc.get_dictionary(parent.as_reference().unwrap()).unwrap();
+                parent.get(b"MediaBox").ok().cloned()
+            });
+            assert_eq!(mb.unwrap().as_array().unwrap()[3].as_i64().unwrap(), 400);
+        }
+        // Only one catalog and one page tree are left.
+        let count = |t: &[u8]| {
+            doc.objects
+                .values()
+                .filter(|o| {
+                    o.as_dict()
+                        .ok()
+                        .and_then(|d| d.get(b"Type").ok())
+                        .and_then(|t| t.as_name().ok())
+                        == Some(t)
+                })
+                .count()
+        };
+        assert_eq!(count(b"Catalog"), 1);
+        assert_eq!(count(b"Pages"), 1);
+    }
 
     fn chrome_opts(global: PdfGlobal) -> wkhtmltopdf_core::ChromePdfOptions {
         let conv = PdfConverter::new(global);
