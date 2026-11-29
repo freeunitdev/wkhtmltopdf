@@ -37,7 +37,7 @@ impl HtmlInput {
             HtmlInput::Url(url) => url.clone(),
             HtmlInput::File(path) => {
                 let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
-                format!("file://{}", abs.display())
+                crate::charset::file_url(&abs)
             }
         }
     }

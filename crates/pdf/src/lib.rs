@@ -83,37 +83,35 @@ impl PdfConverter {
 // ---------------------------------------------------------------------------
 
 impl PdfConverter {
-    /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
-    fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{ChromePdfOptions, HtmlInput, chrome_print_to_pdf};
-
-        let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
-        let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
-        let margin_bottom_mm = unit_real_to_mm(&self.global.margin.bottom);
-        let margin_left_mm = unit_real_to_mm(&self.global.margin.left);
-        let margin_right_mm = unit_real_to_mm(&self.global.margin.right);
-
-        // Convert mm → inches for Chrome (1 inch = 25.4 mm).
+    /// Build the `Page.printToPDF` settings for one page object.
+    fn chrome_options(&self, object: &PdfObject) -> wkhtmltopdf_core::ChromePdfOptions {
+        // Portrait size: Chromium rotates the page itself when `landscape`
+        // is set. `page_dimensions_mm` swaps the sides, so it is not used
+        // here (a second rotation would give a portrait page).
+        let (page_w_mm, page_h_mm) = named_page_size_mm(&self.global);
         let mm_to_in = |mm: f32| mm as f64 / 25.4;
+        let margin = |m: &UnitReal| mm_to_in(unit_real_to_mm(m));
 
-        let opts = ChromePdfOptions {
+        wkhtmltopdf_core::ChromePdfOptions {
             page_width_inches: mm_to_in(page_w_mm),
             page_height_inches: mm_to_in(page_h_mm),
-            margin_top_inches: mm_to_in(margin_top_mm),
-            margin_bottom_inches: mm_to_in(margin_bottom_mm),
-            margin_left_inches: mm_to_in(margin_left_mm),
-            margin_right_inches: mm_to_in(margin_right_mm),
-            print_background: true,
+            margin_top_inches: margin(&self.global.margin.top),
+            margin_bottom_inches: margin(&self.global.margin.bottom),
+            margin_left_inches: margin(&self.global.margin.left),
+            margin_right_inches: margin(&self.global.margin.right),
+            print_background: object.web.background,
             landscape: matches!(self.global.orientation, Orientation::Landscape),
-            js_delay: self
-                .objects
-                .first()
-                .map(|o| o.load.js_delay)
-                .unwrap_or(200),
-            no_sandbox: false,
-            generate_tagged_pdf: false,
-            ..ChromePdfOptions::default()
-        };
+            js_delay: object.load.js_delay,
+            print_media_type: object.load.print_media_type,
+            window_status: object.load.window_status.clone(),
+            default_encoding: object.web.default_encoding.clone(),
+            ..wkhtmltopdf_core::ChromePdfOptions::default()
+        }
+    }
+
+    /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
+    fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
+        use wkhtmltopdf_core::{chrome_print_to_pdf, HtmlInput};
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
 
@@ -134,6 +132,7 @@ impl PdfConverter {
                 HtmlInput::File(page_src.into())
             };
 
+            let opts = self.chrome_options(object);
             let pdf_bytes = chrome_print_to_pdf(&input, &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
@@ -1387,6 +1386,75 @@ fn escape_xml_attr(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chrome_opts(global: PdfGlobal) -> wkhtmltopdf_core::ChromePdfOptions {
+        let conv = PdfConverter::new(global);
+        conv.chrome_options(&PdfObject::default())
+    }
+
+    #[test]
+    fn chrome_options_a4_portrait() {
+        let o = chrome_opts(PdfGlobal::default());
+        assert!((o.page_width_inches - 8.27).abs() < 0.01);
+        assert!((o.page_height_inches - 11.69).abs() < 0.01);
+        assert!(!o.landscape);
+    }
+
+    #[test]
+    fn chrome_options_landscape_keeps_portrait_size() {
+        let mut g = PdfGlobal::default();
+        g.size.page_size = PageSize::A3;
+        g.orientation = Orientation::Landscape;
+        let o = chrome_opts(g);
+        // Portrait size plus the flag: Chromium rotates only once.
+        assert!((o.page_width_inches - 297.0 / 25.4).abs() < 0.01);
+        assert!((o.page_height_inches - 420.0 / 25.4).abs() < 0.01);
+        assert!(o.landscape);
+    }
+
+    #[test]
+    fn chrome_options_custom_size_and_margins() {
+        let mut g = PdfGlobal::default();
+        g.size.width = Some(UnitReal {
+            value: 100.0,
+            unit: Unit::Millimeter,
+        });
+        g.size.height = Some(UnitReal {
+            value: 15.0,
+            unit: Unit::Centimeter,
+        });
+        g.margin.top = UnitReal {
+            value: 40.0,
+            unit: Unit::Millimeter,
+        };
+        g.margin.left = UnitReal {
+            value: 1.0,
+            unit: Unit::Inch,
+        };
+        let o = chrome_opts(g);
+        assert!((o.page_width_inches - 100.0 / 25.4).abs() < 0.001);
+        assert!((o.page_height_inches - 150.0 / 25.4).abs() < 0.001);
+        assert!((o.margin_top_inches - 40.0 / 25.4).abs() < 0.001);
+        assert!((o.margin_left_inches - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn chrome_options_follow_page_object() {
+        let conv = PdfConverter::new(PdfGlobal::default());
+        let mut obj = PdfObject::default();
+        obj.web.background = false;
+        obj.web.default_encoding = Some("windows-1251".into());
+        obj.load.print_media_type = true;
+        obj.load.js_delay = 700;
+        obj.load.window_status = Some("ready".into());
+        let o = conv.chrome_options(&obj);
+        assert!(!o.print_background);
+        assert!(o.print_media_type);
+        assert_eq!(o.js_delay, 700);
+        assert_eq!(o.window_status.as_deref(), Some("ready"));
+        assert_eq!(o.default_encoding.as_deref(), Some("windows-1251"));
+        assert!(!o.generate_tagged_pdf);
+    }
 
     #[test]
     fn pdf_converter_new_has_no_objects() {

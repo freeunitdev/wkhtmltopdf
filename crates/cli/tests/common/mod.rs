@@ -230,3 +230,66 @@ pub fn chromium_processes() -> usize {
         })
         .count()
 }
+
+/// Return the convert result without the exit code check.
+pub fn convert_raw(dir: &Path, args: &[&str], input: &Path) -> (Output, PathBuf) {
+    let out = dir.join("out.pdf");
+    let mut all: Vec<&str> = args.to_vec();
+    all.push(input.to_str().unwrap());
+    all.push(out.to_str().unwrap());
+    (run(&all), out)
+}
+
+/// RGB of the pixel at (`x`, `y`) percent of page 1, rendered at 20 dpi.
+pub fn pixel(pdf: &Path, x: f64, y: f64) -> (u8, u8, u8) {
+    let o = Command::new("pdftoppm")
+        .args(["-r", "20", "-f", "1", "-l", "1"])
+        .arg(pdf)
+        .output()
+        .expect("pdftoppm (poppler-utils) is required");
+    let data = o.stdout;
+    // Binary PPM: "P6\n<w> <h>\n255\n" + RGB bytes.
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while fields.len() < 4 {
+        while data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let start = pos;
+        while !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        fields.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
+    }
+    pos += 1;
+    let w: usize = fields[1].parse().unwrap();
+    let h: usize = fields[2].parse().unwrap();
+    let px = ((w as f64 * x / 100.0) as usize).min(w - 1);
+    let py = ((h as f64 * y / 100.0) as usize).min(h - 1);
+    let i = pos + (py * w + px) * 3;
+    (data[i], data[i + 1], data[i + 2])
+}
+
+/// Number of image XObjects in the file.
+pub fn image_count(pdf: &Path) -> usize {
+    let doc = load(pdf);
+    doc.objects
+        .values()
+        .filter(|o| {
+            let d = match o {
+                Object::Stream(s) => &s.dict,
+                _ => return false,
+            };
+            d.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) == Some(b"Image")
+        })
+        .count()
+}
+
+/// A 1×1 red PNG.
+pub const RED_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];

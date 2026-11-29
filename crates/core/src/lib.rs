@@ -7,6 +7,7 @@
 
 pub mod renderer;
 pub mod cdp;
+pub mod charset;
 pub mod chrome;
 pub mod webkit;
 pub use renderer::{HeadlessRenderer, HtmlInput, RenderError, RenderedPage, Renderer};

@@ -38,3 +38,181 @@ fn ru_default_font_embedded() {
         assert!(embedded, "font {name} is not embedded");
     }
 }
+
+/// Encode Russian text to windows-1251.
+fn cp1251(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|c| match c {
+            'а'..='я' => 0xE0 + (c as u32 - 'а' as u32) as u8,
+            'А'..='Я' => 0xC0 + (c as u32 - 'А' as u32) as u8,
+            'ё' => 0xB8,
+            'Ё' => 0xA8,
+            c if c.is_ascii() => c as u8,
+            c => panic!("no windows-1251 code for {c}"),
+        })
+        .collect()
+}
+
+fn page(body: &str, style: &str) -> String {
+    format!("<html><head><meta charset=\"utf-8\"><style>{style}</style></head><body>{body}</body></html>")
+}
+
+#[test]
+fn ru_text_encoding_key() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(
+        dir.path(),
+        "in.html",
+        &format!("<html><body><p>{PANGRAM}</p></body></html>"),
+    );
+    let text = pdf_text(&convert(dir.path(), &["--encoding", "UTF-8"], &input));
+    assert!(text.contains(PANGRAM), "{text}");
+    assert!(!text.contains('Ð') && !text.contains('Ñ'), "{text}");
+}
+
+#[test]
+fn ru_text_cp1251() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.html");
+    let mut html = b"<html><body><p>".to_vec();
+    html.extend(cp1251(PANGRAM));
+    html.extend(b"</p></body></html>");
+    std::fs::write(&input, html).unwrap();
+    let text = pdf_text(&convert(
+        dir.path(),
+        &["--encoding", "windows-1251"],
+        &input,
+    ));
+    assert!(text.contains(PANGRAM), "{text}");
+}
+
+#[test]
+fn ru_relative_paths_kept() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("qr.png"), RED_PNG).unwrap();
+    let html = format!(
+        "<html><body><p>{PANGRAM}</p><img src=\"qr.png\" width=\"80\" height=\"80\"></body></html>"
+    );
+    let input = write_html(dir.path(), "in.html", &html);
+    let pdf = convert(dir.path(), &["--encoding", "UTF-8"], &input);
+    assert!(pdf_text(&pdf).contains(PANGRAM));
+    assert_eq!(image_count(&pdf), 1, "the relative image is not in the PDF");
+}
+
+#[test]
+fn ru_letters_yo_and_signs() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let signs = "ё Ё № « » — …";
+    let input = write_html(dir.path(), "in.html", &page(&format!("<p>{signs}</p>"), ""));
+    let text = pdf_text(&convert(dir.path(), &[], &input));
+    for s in signs.split(' ') {
+        assert!(text.contains(s), "{s} not found in {text}");
+    }
+}
+
+fn font_names(style: &str, body: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", &page(body, style));
+    let pdf = convert(dir.path(), &[], &input);
+    fonts(&pdf).into_iter().map(|(n, _)| n).collect()
+}
+
+#[test]
+fn ru_arial_maps_to_dejavu_condensed() {
+    if !chrome_ready() {
+        return;
+    }
+    let names = font_names("body{font-family:Arial}", &format!("<p>{PANGRAM}</p>"));
+    assert!(
+        names.iter().any(|n| n.contains("DejaVuSansCondensed")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn ru_myserif_maps_to_dejavu_serif() {
+    if !chrome_ready() {
+        return;
+    }
+    let names = font_names("body{font-family:Myserif}", &format!("<p>{PANGRAM}</p>"));
+    assert!(
+        names.iter().any(|n| n.contains("DejaVuSerifCondensed")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn ru_bold_italic() {
+    if !chrome_ready() {
+        return;
+    }
+    let body = format!("<p><b>{PANGRAM}</b></p><p><i>{PANGRAM}</i></p>");
+    let names = font_names("body{font-family:Arial}", &body);
+    assert!(
+        names.iter().any(|n| n.contains("Condensed-Bold")),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("Condensed-Oblique") || n.contains("Condensed-Italic")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn ru_font_face_project() {
+    if !chrome_ready() {
+        return;
+    }
+    let font = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+    if !std::path::Path::new(font).is_file() {
+        eprintln!("skip: {font} not found");
+        return;
+    }
+    let style = format!("@font-face{{font-family:ProjectFace;src:url(file://{font})}} body{{font-family:ProjectFace}}");
+    let names = font_names(&style, &format!("<p>{PANGRAM}</p>"));
+    assert!(
+        names.iter().any(|n| n.contains("DejaVuSansMono")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn ru_no_fonts_warning() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // An empty fontconfig configuration: fc-list finds no fonts.
+    let conf = dir.path().join("fonts.conf");
+    std::fs::write(&conf, "<?xml version=\"1.0\"?><fontconfig></fontconfig>").unwrap();
+    let input = write_html(
+        dir.path(),
+        "in.html",
+        &page(&format!("<p>{PANGRAM}</p>"), ""),
+    );
+    let out = dir.path().join("out.pdf");
+    let o = std::process::Command::new(bin())
+        .args(["--backend", "chrome"])
+        .arg(&input)
+        .arg(&out)
+        .env("FONTCONFIG_FILE", &conf)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    assert!(stderr.contains("no fonts with Cyrillic"), "{stderr}");
+}

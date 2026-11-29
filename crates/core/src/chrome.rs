@@ -154,7 +154,8 @@ impl Renderer for ChromeRenderer {
 
 /// Settings for `Page.printToPDF`.
 pub struct ChromePdfOptions {
-    /// Page width/height in inches (Chrome uses inches for print dimensions).
+    /// Portrait page width/height in inches. For landscape output, keep the
+    /// portrait values and set `landscape`: Chromium rotates the page.
     pub page_width_inches: f64,
     pub page_height_inches: f64,
     /// Margins in inches.
@@ -172,6 +173,13 @@ pub struct ChromePdfOptions {
     pub no_sandbox: bool,
     /// Whether to generate a tagged (accessible) PDF.
     pub generate_tagged_pdf: bool,
+    /// Use the `print` CSS media type. If false, the page is printed with
+    /// the `screen` media type, as wkhtmltopdf 0.12 does.
+    pub print_media_type: bool,
+    /// Wait until `window.status` has this value before printing.
+    pub window_status: Option<String>,
+    /// Encoding for local pages without a charset (`--encoding`).
+    pub default_encoding: Option<String>,
     /// Total time limit for one conversion. When it expires, the
     /// Chromium process group is killed.
     pub timeout: Duration,
@@ -192,6 +200,9 @@ impl Default for ChromePdfOptions {
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
+            print_media_type: false,
+            window_status: None,
+            default_encoding: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -200,9 +211,19 @@ impl Default for ChromePdfOptions {
 /// Build the parameters of `Page.printToPDF`.
 pub fn print_to_pdf_params(opts: &ChromePdfOptions) -> Value {
     json!({
-        "displayHeaderFooter": false,
+        "paperWidth": opts.page_width_inches,
+        "paperHeight": opts.page_height_inches,
+        "landscape": opts.landscape,
+        "marginTop": opts.margin_top_inches,
+        "marginBottom": opts.margin_bottom_inches,
+        "marginLeft": opts.margin_left_inches,
+        "marginRight": opts.margin_right_inches,
         "printBackground": opts.print_background,
+        "displayHeaderFooter": false,
         "generateTaggedPDF": opts.generate_tagged_pdf,
+        // CSS `@page { size }` wins over the switches, so templates that
+        // already use CSS keep their page size.
+        "preferCSSPageSize": true,
     })
 }
 
@@ -374,6 +395,14 @@ fn print_with_cdp<W: std::io::Write>(
     let s = Some(session.as_str());
 
     cdp.call("Page.enable", json!({}), s)?;
+    if !opts.print_media_type {
+        // wkhtmltopdf 0.12 renders with the screen media type.
+        cdp.call(
+            "Emulation.setEmulatedMedia",
+            json!({ "media": "screen" }),
+            s,
+        )?;
+    }
 
     let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
     if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
@@ -387,6 +416,23 @@ fn print_with_cdp<W: std::io::Write>(
     let delay = Duration::from_millis(opts.js_delay as u64);
     let left = deadline.saturating_duration_since(Instant::now());
     std::thread::sleep(delay.min(left));
+
+    if let Some(status) = &opts.window_status {
+        loop {
+            let r = cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": "window.status", "returnByValue": true }),
+                s,
+            )?;
+            if r["result"]["value"].as_str() == Some(status.as_str()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(CdpError::Timeout(format!("window.status = {status:?}")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     let pdf = cdp.call("Page.printToPDF", print_to_pdf_params(opts), s)?;
     let data = pdf["data"]
@@ -403,6 +449,27 @@ fn print_with_cdp<W: std::io::Write>(
     Ok(bytes)
 }
 
+/// Print a warning once per process when fontconfig has no font with
+/// Cyrillic letters. Without such a font Chromium prints Russian text as
+/// empty boxes. If `fc-list` is missing, there is no warning.
+fn warn_if_no_cyrillic_fonts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(out) = std::process::Command::new("fc-list")
+            .args([":lang=ru", "family"])
+            .output()
+        else {
+            return;
+        };
+        if out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace) {
+            eprintln!(
+                "Warning: no fonts with Cyrillic letters found (fc-list :lang=ru is empty). \
+                 Install fonts-dejavu-core or fonts-liberation2."
+            );
+        }
+    });
+}
+
 /// Render an HTML page to PDF with Chromium through the DevTools protocol.
 ///
 /// The function starts one Chromium, sends `Page.printToPDF` and stops the
@@ -412,8 +479,23 @@ pub fn chrome_print_to_pdf(
     opts: &ChromePdfOptions,
 ) -> Result<Vec<u8>, RenderError> {
     let chrome = find_chrome()?;
+    warn_if_no_cyrillic_fonts();
     let deadline = Instant::now() + opts.timeout;
     let (mut browser, mut cdp) = launch(&chrome, opts, deadline)?;
+
+    // `--encoding`: print a copy of the page with a charset declaration.
+    let copy_dir = tempfile::tempdir().map_err(RenderError::Io)?;
+    let input = match (input, &opts.default_encoding) {
+        (HtmlInput::File(path), Some(enc)) => {
+            match crate::charset::copy_with_charset(path, enc, copy_dir.path())
+                .map_err(RenderError::Io)?
+            {
+                Some(copy) => HtmlInput::File(copy),
+                None => input.clone(),
+            }
+        }
+        _ => input.clone(),
+    };
 
     let result = print_with_cdp(&mut cdp, &input.to_url_string(), opts, deadline);
     match result {
@@ -439,6 +521,25 @@ pub fn chrome_print_to_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_params_carry_page_settings() {
+        let opts = ChromePdfOptions {
+            landscape: true,
+            print_background: false,
+            margin_top_inches: 1.5,
+            ..ChromePdfOptions::default()
+        };
+        let p = print_to_pdf_params(&opts);
+        assert_eq!(p["paperWidth"], 8.27);
+        assert_eq!(p["paperHeight"], 11.69);
+        assert_eq!(p["landscape"], true);
+        assert_eq!(p["marginTop"], 1.5);
+        assert_eq!(p["printBackground"], false);
+        assert_eq!(p["generateTaggedPDF"], false);
+        assert_eq!(p["preferCSSPageSize"], true);
+        assert_eq!(p["displayHeaderFooter"], false);
+    }
 
     #[test]
     fn chrome_pdf_options_default_is_a4() {
