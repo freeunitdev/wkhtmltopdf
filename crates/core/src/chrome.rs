@@ -153,6 +153,7 @@ impl Renderer for ChromeRenderer {
 // ---------------------------------------------------------------------------
 
 /// Settings for `Page.printToPDF`.
+#[derive(Debug, Clone)]
 pub struct ChromePdfOptions {
     /// Portrait page width/height in inches. For landscape output, keep the
     /// portrait values and set `landscape`: Chromium rotates the page.
@@ -180,6 +181,10 @@ pub struct ChromePdfOptions {
     pub window_status: Option<String>,
     /// Encoding for local pages without a charset (`--encoding`).
     pub default_encoding: Option<String>,
+    /// `--zoom`: content scale factor.
+    pub zoom: f64,
+    /// Shrink the page as Qt WebKit does (`--enable-smart-shrinking`).
+    pub smart_shrinking: bool,
     /// Chromium header template (see [`crate::header_footer`]).
     pub header_template: Option<String>,
     /// Chromium footer template (see [`crate::header_footer`]).
@@ -207,11 +212,72 @@ impl Default for ChromePdfOptions {
             print_media_type: false,
             window_status: None,
             default_encoding: None,
+            zoom: 1.0,
+            smart_shrinking: true,
             header_template: None,
             footer_template: None,
             timeout: Duration::from_secs(60),
         }
     }
+}
+
+/// Qt WebKit lays out a printed page `1.25` times wider than the paper
+/// and shrinks it to the paper width. Wider content shrinks up to `2`
+/// times. wkhtmltopdf 0.12 calls this smart shrinking.
+pub const MIN_SHRINK: f64 = 1.25;
+/// The largest shrink factor of smart shrinking.
+pub const MAX_SHRINK: f64 = 2.0;
+/// Range of the `scale` parameter of `Page.printToPDF`.
+const SCALE_RANGE: (f64, f64) = (0.1, 2.0);
+
+/// Width of the printable area in CSS pixels (96 per inch).
+pub fn printable_width_px(opts: &ChromePdfOptions) -> f64 {
+    let paper = if opts.landscape {
+        opts.page_height_inches
+    } else {
+        opts.page_width_inches
+    };
+    ((paper - opts.margin_left_inches - opts.margin_right_inches) * 96.0).max(1.0)
+}
+
+fn zoom_of(opts: &ChromePdfOptions) -> f64 {
+    if opts.zoom.is_finite() && opts.zoom > 0.0 {
+        opts.zoom
+    } else {
+        1.0
+    }
+}
+
+/// Viewport width for the smart shrinking layout, in CSS pixels.
+pub fn layout_width_px(opts: &ChromePdfOptions) -> f64 {
+    (printable_width_px(opts) * MIN_SHRINK / zoom_of(opts)).round()
+}
+
+/// The `scale` for `Page.printToPDF` and an optional warning.
+///
+/// `content_width_px` is the document width (`scrollWidth`) in the
+/// smart shrinking layout. It is `None` when smart shrinking is off.
+pub fn print_scale(
+    opts: &ChromePdfOptions,
+    content_width_px: Option<f64>,
+) -> (f64, Option<String>) {
+    let zoom = zoom_of(opts);
+    let shrink = match content_width_px {
+        Some(w) if opts.smart_shrinking => {
+            (zoom * w / printable_width_px(opts)).clamp(MIN_SHRINK, MAX_SHRINK)
+        }
+        _ => 1.0,
+    };
+    let scale = zoom / shrink;
+    let clamped = scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1);
+    let warning = (clamped != scale).then(|| {
+        format!(
+            "Warning: page scale {scale:.3} (--zoom {zoom}) is out of the range \
+             {}-{}, using {clamped}",
+            SCALE_RANGE.0, SCALE_RANGE.1
+        )
+    });
+    (clamped, warning)
 }
 
 /// Build the parameters of `Page.printToPDF`.
@@ -419,6 +485,20 @@ fn print_with_cdp<W: std::io::Write>(
         )?;
     }
 
+    if opts.smart_shrinking {
+        // Lay out the page as wide as Qt WebKit does, to measure it.
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": layout_width_px(opts) as i64,
+                "height": 960,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            s,
+        )?;
+    }
+
     let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
     if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
         return Err(CdpError::Command {
@@ -449,7 +529,28 @@ fn print_with_cdp<W: std::io::Write>(
         }
     }
 
-    let pdf = cdp.call("Page.printToPDF", print_to_pdf_params(opts), s)?;
+    let content_width = if opts.smart_shrinking {
+        let r = cdp.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "Math.max(document.documentElement.scrollWidth, \
+                               document.body ? document.body.scrollWidth : 0)",
+                "returnByValue": true,
+            }),
+            s,
+        )?;
+        cdp.call("Emulation.clearDeviceMetricsOverride", json!({}), s)?;
+        r["result"]["value"].as_f64()
+    } else {
+        None
+    };
+    let (scale, warning) = print_scale(opts, content_width);
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let mut params = print_to_pdf_params(opts);
+    params["scale"] = json!(scale);
+    let pdf = cdp.call("Page.printToPDF", params, s)?;
     let data = pdf["data"]
         .as_str()
         .ok_or_else(|| CdpError::Protocol("Page.printToPDF returned no data".into()))?;
@@ -555,6 +656,71 @@ mod tests {
         assert_eq!(p["preferCSSPageSize"], true);
         assert_eq!(p["displayHeaderFooter"], false);
         assert!(p.get("headerTemplate").is_none());
+    }
+
+    fn scale_of(opts: ChromePdfOptions, width: Option<f64>) -> f64 {
+        print_scale(&opts, width).0
+    }
+
+    #[test]
+    fn printable_width_follows_orientation() {
+        let a4 = ChromePdfOptions::default();
+        assert!((printable_width_px(&a4) - (8.27 - 0.78) * 96.0).abs() < 0.01);
+        let land = ChromePdfOptions {
+            landscape: true,
+            ..ChromePdfOptions::default()
+        };
+        assert!((printable_width_px(&land) - (11.69 - 0.78) * 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn smart_shrinking_scale() {
+        let o = ChromePdfOptions::default();
+        let w = printable_width_px(&o);
+        // A narrow page shrinks by the minimum factor.
+        assert!((scale_of(o.clone(), Some(w)) - 0.8).abs() < 1e-9);
+        // A page 1.6 times wider than the paper shrinks by 1.6.
+        assert!((scale_of(o.clone(), Some(w * 1.6)) - 1.0 / 1.6).abs() < 1e-9);
+        // Very wide pages stop at the maximum factor.
+        assert!((scale_of(o.clone(), Some(w * 5.0)) - 0.5).abs() < 1e-9);
+        // The layout viewport is 1.25 times the printable width.
+        assert!((layout_width_px(&o) - (w * 1.25).round()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_and_shrinking() {
+        let o = ChromePdfOptions {
+            zoom: 0.82,
+            ..ChromePdfOptions::default()
+        };
+        let w = printable_width_px(&o);
+        assert!((scale_of(o.clone(), Some(w / 0.82)) - 0.82 / 1.25).abs() < 1e-9);
+        let off = ChromePdfOptions {
+            zoom: 0.5,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        assert!((scale_of(off, Some(w * 3.0)) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scale_out_of_range_is_clamped() {
+        let big = ChromePdfOptions {
+            zoom: 5.0,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        let (scale, warning) = print_scale(&big, None);
+        assert_eq!(scale, 2.0);
+        assert!(warning.unwrap().contains("out of the range"));
+        let small = ChromePdfOptions {
+            zoom: 0.05,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        assert_eq!(print_scale(&small, None).0, 0.1);
+        let ok = ChromePdfOptions::default();
+        assert!(print_scale(&ok, None).1.is_none());
     }
 
     #[test]

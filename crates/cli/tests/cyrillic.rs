@@ -275,3 +275,27 @@ fn ru_header_html_cp1251() {
     let text = pdf_text(&convert(dir.path(), &args, &input));
     assert!(text.contains(PANGRAM) && text.contains("тело"), "{text}");
 }
+
+#[test]
+fn ru_big_table_speed() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut html = String::from("<html><head><meta charset=\"utf-8\"></head><body><table>");
+    for i in 1..=20_000 {
+        html.push_str(&format!(
+            "<tr><td>{i}</td><td>Строка номер {i}, русский текст</td></tr>"
+        ));
+    }
+    html.push_str("</table></body></html>");
+    let input = write_html(dir.path(), "in.html", &html);
+    let start = std::time::Instant::now();
+    let pdf = convert(dir.path(), &[], &input);
+    let took = start.elapsed();
+    // Plan section 8.3: not slower than wkhtmltopdf 0.13 on the same table.
+    assert!(took.as_secs_f64() <= 6.4, "took {took:?}");
+    let texts = page_texts(&pdf);
+    assert!(texts.last().unwrap().contains("Строка номер 20000"));
+    assert_eq!(count_type(&pdf, b"StructElem"), 0);
+}

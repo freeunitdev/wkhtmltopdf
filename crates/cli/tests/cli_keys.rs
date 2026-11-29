@@ -438,3 +438,70 @@ fn header_html_style_applied() {
         "{text}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Zoom and smart shrinking
+// ---------------------------------------------------------------------------
+
+/// Width in points of the word `First` on page 1 of `BODY`.
+fn word_width(args: &[&str]) -> f64 {
+    let dir = tempfile::tempdir().unwrap();
+    let words = first_page_words(&pdf_with(dir.path(), args, None));
+    let w = words.iter().find(|w| w.0 == "First").expect("word First");
+    w.3 - w.1
+}
+
+#[test]
+fn zoom_shrinks_text() {
+    if !chrome_ready() {
+        return;
+    }
+    let normal = word_width(&[]);
+    let half = word_width(&["--zoom", "0.5"]);
+    let ratio = half / normal;
+    assert!((ratio - 0.5).abs() < 0.025, "ratio {ratio}");
+}
+
+#[test]
+fn zoom_out_of_range() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", BODY);
+    let (o, pdf) = convert_raw(dir.path(), &["--zoom", "5"], &input);
+    assert!(o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("out of the range"), "{stderr}");
+    assert!(pdf_text(&pdf).contains("First line"));
+}
+
+#[test]
+fn smart_shrinking_by_default() {
+    if !chrome_ready() {
+        return;
+    }
+    // Qt WebKit lays out the page 1.25 times wider and shrinks it.
+    let shrunk = word_width(&[]);
+    let full = word_width(&["--disable-smart-shrinking"]);
+    let ratio = shrunk / full;
+    assert!((ratio - 0.8).abs() < 0.02, "ratio {ratio}");
+}
+
+#[test]
+fn smart_shrinking_fits_wide_page() {
+    if !chrome_ready() {
+        return;
+    }
+    // 1100 px is 1.53 times the A4 printable width (718 px).
+    let html = "<html><body style=\"margin:0\"><div style=\"width:1100px\">\
+                <span>LEFTEDGE</span><span style=\"float:right\">RIGHTEDGE</span></div></body></html>";
+    let dir = tempfile::tempdir().unwrap();
+    let words = first_page_words(&pdf_with(dir.path(), &[], Some(html)));
+    let right = words
+        .iter()
+        .find(|w| w.0 == "RIGHTEDGE")
+        .expect("right edge is cut off");
+    // The right margin starts at 595.3 - 28.3 = 567 pt.
+    assert!(right.3 <= 568.0, "right edge at {}", right.3);
+}

@@ -105,6 +105,8 @@ impl PdfConverter {
             print_media_type: object.load.print_media_type,
             window_status: object.load.window_status.clone(),
             default_encoding: object.web.default_encoding.clone(),
+            zoom: object.load.zoom,
+            smart_shrinking: object.web.enable_intelligent_shrinking,
             ..wkhtmltopdf_core::ChromePdfOptions::default()
         }
     }
