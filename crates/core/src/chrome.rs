@@ -190,8 +190,33 @@ pub struct ChromePdfOptions {
     /// Chromium footer template (see [`crate::header_footer`]).
     pub footer_template: Option<String>,
     /// Total time limit for one conversion. When it expires, the
-    /// Chromium process group is killed.
+    /// Chromium process group is killed. The default is 60 seconds. The
+    /// environment variable `WKHTMLTOPDF_CHROME_TIMEOUT` (seconds) changes it.
     pub timeout: Duration,
+    /// Print every page on its own with fixed page numbers (see
+    /// [`PageNumbering`]). Used when several inputs share one numbering.
+    pub numbering: Option<PageNumbering>,
+}
+
+/// Page numbers of one input inside a document built from several inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageNumbering {
+    /// Number of the first page of this input in the whole document.
+    pub first: u32,
+    /// Number of pages in the whole document.
+    pub total: u32,
+    /// Number of pages of this input.
+    pub pages: u32,
+}
+
+/// Default time limit: `WKHTMLTOPDF_CHROME_TIMEOUT` seconds, or 60.
+fn default_timeout() -> Duration {
+    let secs = std::env::var("WKHTMLTOPDF_CHROME_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(60);
+    Duration::from_secs(secs)
 }
 
 impl Default for ChromePdfOptions {
@@ -216,7 +241,8 @@ impl Default for ChromePdfOptions {
             smart_shrinking: true,
             header_template: None,
             footer_template: None,
-            timeout: Duration::from_secs(60),
+            timeout: default_timeout(),
+            numbering: None,
         }
     }
 }
@@ -450,7 +476,7 @@ fn print_with_cdp<W: std::io::Write>(
     url: &str,
     opts: &ChromePdfOptions,
     deadline: Instant,
-) -> Result<Vec<u8>, CdpError> {
+) -> Result<Vec<Vec<u8>>, CdpError> {
     let targets = cdp.call("Target.getTargets", json!({}), None)?;
     let page = targets["targetInfos"]
         .as_array()
@@ -461,7 +487,7 @@ fn print_with_cdp<W: std::io::Write>(
         Some(id) => id,
         None => cdp.call("Target.createTarget", json!({ "url": "about:blank" }), None)?["targetId"]
             .as_str()
-            .unwrap_or_default()
+            .ok_or_else(|| CdpError::Protocol("no targetId from Chromium".into()))?
             .to_string(),
     };
     let attached = cdp.call(
@@ -476,6 +502,11 @@ fn print_with_cdp<W: std::io::Write>(
     let s = Some(session.as_str());
 
     cdp.call("Page.enable", json!({}), s)?;
+    cdp.call(
+        "Page.setLifecycleEventsEnabled",
+        json!({ "enabled": true }),
+        s,
+    )?;
     if !opts.print_media_type {
         // wkhtmltopdf 0.12 renders with the screen media type.
         cdp.call(
@@ -506,7 +537,18 @@ fn print_with_cdp<W: std::io::Write>(
             message: format!("failed to load {url}: {err}"),
         });
     }
-    cdp.wait_event("Page.loadEventFired", s)?;
+    // The `load` event of this navigation. A `load` of the start page
+    // (about:blank) has another loaderId and does not count.
+    match nav["loaderId"].as_str() {
+        Some(loader) => {
+            cdp.wait_event_where("Page.lifecycleEvent", s, |p| {
+                p["name"] == "load" && p["loaderId"] == loader
+            })?;
+        }
+        None => {
+            cdp.wait_event("Page.loadEventFired", s)?;
+        }
+    }
 
     let delay = Duration::from_millis(opts.js_delay as u64);
     let left = deadline.saturating_duration_since(Instant::now());
@@ -550,7 +592,31 @@ fn print_with_cdp<W: std::io::Write>(
     }
     let mut params = print_to_pdf_params(opts);
     params["scale"] = json!(scale);
-    let pdf = cdp.call("Page.printToPDF", params, s)?;
+    let Some(n) = opts.numbering else {
+        return Ok(vec![print_page(cdp, params, s)?]);
+    };
+    // Chromium numbers the pages of one print job. For a document built
+    // from several inputs, print each page with fixed numbers.
+    let mut pages = Vec::with_capacity(n.pages as usize);
+    for k in 0..n.pages {
+        let mut p = params.clone();
+        p["pageRanges"] = json!((k + 1).to_string());
+        for key in ["headerTemplate", "footerTemplate"] {
+            if let Some(t) = p[key].as_str() {
+                p[key] = json!(fill_page_vars(t, n.first + k, n.total));
+            }
+        }
+        pages.push(print_page(cdp, p, s)?);
+    }
+    Ok(pages)
+}
+
+fn print_page<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    params: Value,
+    session: Option<&str>,
+) -> Result<Vec<u8>, CdpError> {
+    let pdf = cdp.call("Page.printToPDF", params, session)?;
     let data = pdf["data"]
         .as_str()
         .ok_or_else(|| CdpError::Protocol("Page.printToPDF returned no data".into()))?;
@@ -563,6 +629,64 @@ fn print_with_cdp<W: std::io::Write>(
         ));
     }
     Ok(bytes)
+}
+
+/// Return true if the element `tag` (text from `<` to `>`) has `class` in
+/// its `class` attribute.
+fn tag_has_class(tag: &str, class: &str) -> bool {
+    let Some(i) = tag.find("class=") else {
+        return false;
+    };
+    let rest = &tag[i + 6..];
+    let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    rest[1..]
+        .split(q)
+        .next()
+        .is_some_and(|v| v.split_whitespace().any(|c| c == class))
+}
+
+/// Replace the content of the `pageNumber` and `totalPages` elements of a
+/// Chromium template with fixed numbers.
+pub fn fill_page_vars(template: &str, page: u32, total: u32) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(lt) = rest.find('<') {
+        let Some(gt) = rest[lt..].find('>') else {
+            break;
+        };
+        let end = lt + gt + 1;
+        let tag = &rest[lt..end];
+        let (value, class) = if tag_has_class(tag, "pageNumber") {
+            (Some(page), "pageNumber")
+        } else if tag_has_class(tag, "totalPages") {
+            (Some(total), "totalPages")
+        } else {
+            (None, "")
+        };
+        if value.is_some() {
+            // Chromium fills every element with these classes itself, so
+            // the class is renamed and the number is written as text.
+            out.push_str(&rest[..lt]);
+            out.push_str(&tag.replacen(class, &format!("wk-{class}"), 1));
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+        if let (Some(v), Some(close)) = (value, rest.find("</")) {
+            out.push_str(&v.to_string());
+            rest = &rest[close..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Return true if a Chromium template shows the page number or the page
+/// count.
+pub fn uses_page_vars(template: &str) -> bool {
+    template.contains("pageNumber") || template.contains("totalPages")
 }
 
 /// Print a warning once per process when fontconfig has no font with
@@ -594,19 +718,38 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<Vec<u8>, RenderError> {
+    let mut opts = opts.clone();
+    opts.numbering = None;
+    let mut pages = print_pages(input, &opts)?;
+    Ok(pages.remove(0))
+}
+
+/// Like [`chrome_print_to_pdf`], but print every page into its own PDF with
+/// the page numbers of `opts.numbering`.
+pub fn chrome_print_numbered(
+    input: &HtmlInput,
+    opts: &ChromePdfOptions,
+) -> Result<Vec<Vec<u8>>, RenderError> {
+    print_pages(input, opts)
+}
+
+fn print_pages(input: &HtmlInput, opts: &ChromePdfOptions) -> Result<Vec<Vec<u8>>, RenderError> {
     let chrome = find_chrome()?;
     warn_if_no_cyrillic_fonts();
     let deadline = Instant::now() + opts.timeout;
     let (mut browser, mut cdp) = launch(&chrome, opts, deadline)?;
 
     // `--encoding`: print a copy of the page with a charset declaration.
-    let copy_dir = tempfile::tempdir().map_err(RenderError::Io)?;
+    // The copy is deleted when `_copy` goes out of scope.
+    let mut _copy = None;
     let input = match (input, &opts.default_encoding) {
         (HtmlInput::File(path), Some(enc)) => {
-            match crate::charset::copy_with_charset(path, enc, copy_dir.path())
-                .map_err(RenderError::Io)?
-            {
-                Some(copy) => HtmlInput::File(copy),
+            match crate::charset::copy_with_charset(path, enc).map_err(RenderError::Io)? {
+                Some(copy) => {
+                    let copy_input = HtmlInput::File(copy.path().to_path_buf());
+                    _copy = Some(copy);
+                    copy_input
+                }
                 None => input.clone(),
             }
         }
@@ -615,12 +758,12 @@ pub fn chrome_print_to_pdf(
 
     let result = print_with_cdp(&mut cdp, &input.to_url_string(), opts, deadline);
     match result {
-        Ok(bytes) => {
+        Ok(pages) => {
             // Ask for a clean exit. Chromium can close the pipe before it
             // replies, so the result of this call is not important.
             let _ = cdp.call("Browser.close", json!({}), None);
             browser.wait_exit(Duration::from_secs(5));
-            Ok(bytes)
+            Ok(pages)
         }
         // The Chromium log helps only when the browser stopped or hung.
         Err(e @ (CdpError::Closed(_) | CdpError::Timeout(_))) => Err(RenderError::RenderFailed(
@@ -749,5 +892,17 @@ mod tests {
         let result = find_chrome();
         std::env::remove_var("CHROME_PATH");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn page_vars_are_filled() {
+        let t = "<span class=\"pageNumber\"></span>/<span class=\"x totalPages\"></span> \
+                 <b>p</b>";
+        assert_eq!(
+            fill_page_vars(t, 7, 12),
+            "<span class=\"wk-pageNumber\">7</span>/<span class=\"x wk-totalPages\">12</span> <b>p</b>"
+        );
+        assert!(uses_page_vars(t));
+        assert!(!uses_page_vars("<b>x</b>"));
     }
 }

@@ -2,12 +2,17 @@
 //!
 //! Chromium reads a `file://` page without `<meta charset>` as
 //! `windows-1252`. wkhtmltopdf 0.12 used `--encoding` for such pages. The
-//! chrome backend writes a temporary copy of the page with
-//! `<meta charset="...">` and `<base href="...">`. The `<base>` element
-//! keeps relative links to images and styles valid.
+//! chrome backend prints a temporary copy of the page with
+//! `<meta charset="...">`.
+//!
+//! The copy goes next to the original, so relative links to images and
+//! styles stay valid and `#anchor` links stay inside the document. If that
+//! directory is not writable, the copy goes to the temporary directory and
+//! gets a `<base href>` for the relative links. In that case `#anchor`
+//! links do not work in the PDF.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 
 /// Bytes at the start of the document that are searched for a charset.
 const SNIFF_LEN: usize = 4096;
@@ -61,14 +66,18 @@ pub fn file_url(path: &Path) -> String {
     out
 }
 
-/// Insert `<meta charset>` and `<base href>` into the document. The tags go
-/// after `<!DOCTYPE ...>`, so the document mode does not change.
-pub fn add_charset(html: &[u8], encoding: &str, base_dir: &Path) -> Vec<u8> {
-    let mut base = file_url(base_dir);
-    if !base.ends_with('/') {
-        base.push('/');
+/// Insert `<meta charset>` (and `<base href>` when `base_dir` is given) into
+/// the document. The tags go after `<!DOCTYPE ...>`, so the document mode
+/// does not change.
+pub fn add_charset(html: &[u8], encoding: &str, base_dir: Option<&Path>) -> Vec<u8> {
+    let mut tags = format!("<meta charset=\"{encoding}\">");
+    if let Some(dir) = base_dir {
+        let mut base = file_url(dir);
+        if !base.ends_with('/') {
+            base.push('/');
+        }
+        tags.push_str(&format!("<base href=\"{base}\">"));
     }
-    let tags = format!("<meta charset=\"{encoding}\"><base href=\"{base}\">");
     let lower: Vec<u8> = html[..html.len().min(SNIFF_LEN)]
         .iter()
         .map(u8::to_ascii_lowercase)
@@ -84,10 +93,13 @@ pub fn add_charset(html: &[u8], encoding: &str, base_dir: &Path) -> Vec<u8> {
     out
 }
 
-/// If the file at `path` has no charset, write a copy with `encoding` into
-/// `dir` and return the path of the copy. Return `None` if the file
-/// declares a charset itself.
-pub fn copy_with_charset(path: &Path, encoding: &str, dir: &Path) -> io::Result<Option<PathBuf>> {
+/// If the file at `path` has no charset, write a copy with `encoding` and
+/// return it. The copy is deleted when the returned file is dropped. Return
+/// `None` if the file declares a charset itself.
+pub fn copy_with_charset(
+    path: &Path,
+    encoding: &str,
+) -> io::Result<Option<tempfile::NamedTempFile>> {
     if !valid_label(encoding) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -99,11 +111,21 @@ pub fn copy_with_charset(path: &Path, encoding: &str, dir: &Path) -> io::Result<
         return Ok(None);
     }
     let abs = path.canonicalize()?;
-    let base_dir = abs.parent().unwrap_or(Path::new("/"));
-    let name = abs.file_name().map_or("page.html".into(), |n| n.to_owned());
-    let copy = dir.join(name);
-    std::fs::write(&copy, add_charset(&html, encoding, base_dir))?;
-    Ok(Some(copy))
+    let dir = abs.parent().unwrap_or(Path::new("/"));
+    let local = tempfile::Builder::new()
+        .prefix(".wkhtmltopdf-")
+        .suffix(".html")
+        .tempfile_in(dir);
+    let (mut file, base) = match local {
+        Ok(f) => (f, None),
+        Err(_) => (
+            tempfile::Builder::new().suffix(".html").tempfile()?,
+            Some(dir),
+        ),
+    };
+    file.write_all(&add_charset(&html, encoding, base))?;
+    file.flush()?;
+    Ok(Some(file))
 }
 
 #[cfg(test)]
@@ -131,7 +153,11 @@ mod tests {
 
     #[test]
     fn tags_go_after_doctype() {
-        let out = add_charset(b"<!DOCTYPE html><html>", "UTF-8", Path::new("/data/in"));
+        let out = add_charset(
+            b"<!DOCTYPE html><html>",
+            "UTF-8",
+            Some(Path::new("/data/in")),
+        );
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "<!DOCTYPE html><meta charset=\"UTF-8\"><base href=\"file:///data/in/\"><html>"
@@ -140,7 +166,7 @@ mod tests {
 
     #[test]
     fn tags_go_first_without_doctype() {
-        let out = add_charset(b"<p>x</p>", "windows-1251", Path::new("/a b"));
+        let out = add_charset(b"<p>x</p>", "windows-1251", Some(Path::new("/a b")));
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "<meta charset=\"windows-1251\"><base href=\"file:///a%20b/\"><p>x</p>"
@@ -150,7 +176,7 @@ mod tests {
     #[test]
     fn bytes_of_the_body_do_not_change() {
         let body = b"<p>\xD1\xFA\xE5\xF8\xFC</p>"; // "Съешь" in windows-1251
-        let out = add_charset(body, "windows-1251", Path::new("/t"));
+        let out = add_charset(body, "windows-1251", Some(Path::new("/t")));
         assert!(out.ends_with(body));
     }
 
@@ -163,19 +189,27 @@ mod tests {
     }
 
     #[test]
+    fn no_base_without_dir() {
+        let out = add_charset(b"<p>x</p>", "UTF-8", None);
+        assert_eq!(out, b"<meta charset=\"UTF-8\"><p>x</p>");
+    }
+
+    #[test]
     fn copy_is_written_only_without_charset() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("in.html");
-        let out = dir.path().join("out");
-        std::fs::create_dir(&out).unwrap();
 
         std::fs::write(&src, "<p>текст</p>").unwrap();
-        let copy = copy_with_charset(&src, "UTF-8", &out).unwrap().unwrap();
-        let text = std::fs::read_to_string(copy).unwrap();
-        assert!(text.starts_with("<meta charset=\"UTF-8\"><base href=\"file://"));
-        assert!(text.ends_with("<p>текст</p>"));
+        let copy = copy_with_charset(&src, "UTF-8").unwrap().unwrap();
+        // Next to the original: no <base>, anchors keep working.
+        assert_eq!(copy.path().parent(), src.canonicalize().unwrap().parent());
+        let text = std::fs::read_to_string(copy.path()).unwrap();
+        assert_eq!(text, "<meta charset=\"UTF-8\"><p>текст</p>");
+        let path = copy.path().to_path_buf();
+        drop(copy);
+        assert!(!path.exists(), "copy must be deleted");
 
         std::fs::write(&src, "<meta charset=utf-8><p>текст</p>").unwrap();
-        assert!(copy_with_charset(&src, "UTF-8", &out).unwrap().is_none());
+        assert!(copy_with_charset(&src, "UTF-8").unwrap().is_none());
     }
 }

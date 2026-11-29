@@ -148,9 +148,12 @@ impl PdfConverter {
 
     /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{chrome_print_to_pdf, HtmlInput};
+        use wkhtmltopdf_core::header_footer::local_path;
+        use wkhtmltopdf_core::{
+            chrome_print_numbered, chrome_print_to_pdf, uses_page_vars, HtmlInput, PageNumbering,
+        };
 
-        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
+        let mut jobs: Vec<(HtmlInput, wkhtmltopdf_core::ChromePdfOptions)> = Vec::new();
 
         for object in &self.objects {
             // Skip TOC objects for Chrome backend (Chrome renders real HTML).
@@ -165,6 +168,8 @@ impl PdfConverter {
 
             let input = if page_src.starts_with("http://") || page_src.starts_with("https://") {
                 HtmlInput::Url(page_src)
+            } else if page_src.starts_with("file://") {
+                HtmlInput::File(local_path(&page_src).map_err(ConvertError::Render)?)
             } else {
                 HtmlInput::File(page_src.into())
             };
@@ -175,21 +180,62 @@ impl PdfConverter {
                 footer_template,
                 ..self.chrome_options(object)
             };
-            let pdf_bytes = chrome_print_to_pdf(&input, &opts)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
-
-            pdf_parts.push(pdf_bytes);
+            jobs.push((input, opts));
         }
 
-        if pdf_parts.is_empty() {
+        if jobs.is_empty() {
             return Err(ConvertError::Render(
                 "no pages to convert: add at least one PdfObject with a page URL".into(),
             ));
         }
 
+        let render = |e: wkhtmltopdf_core::RenderError| ConvertError::Render(e.to_string());
+        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
+        for (input, opts) in &jobs {
+            pdf_parts.push(chrome_print_to_pdf(input, opts).map_err(render)?);
+        }
+
+        // Chromium counts the pages of each input from 1. With several
+        // inputs, `[page]` and `[topage]` must count the whole document, so
+        // the inputs with these variables are printed again with fixed
+        // page numbers.
+        if jobs.len() > 1 {
+            let uses = |o: &wkhtmltopdf_core::ChromePdfOptions| {
+                [&o.header_template, &o.footer_template]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| uses_page_vars(t))
+            };
+            if jobs.iter().any(|(_, o)| uses(o)) {
+                let counts = pdf_parts
+                    .iter()
+                    .map(|p| lopdf::Document::load_mem(p).map(|d| d.get_pages().len() as u32))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| ConvertError::Render(format!("count pages: {e}")))?;
+                let total: u32 = counts.iter().sum();
+                let mut first = 1;
+                for (i, (input, opts)) in jobs.iter().enumerate() {
+                    if uses(opts) {
+                        let opts = wkhtmltopdf_core::ChromePdfOptions {
+                            numbering: Some(PageNumbering {
+                                first,
+                                total,
+                                pages: counts[i],
+                            }),
+                            ..opts.clone()
+                        };
+                        let pages = chrome_print_numbered(input, &opts).map_err(render)?;
+                        pdf_parts[i] = merge_pdfs(&pages)
+                            .map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))?;
+                    }
+                    first += counts[i];
+                }
+            }
+        }
+
         // If there's only one part, return it directly.
         if pdf_parts.len() == 1 {
-            return Ok(pdf_parts.into_iter().next().unwrap());
+            return Ok(pdf_parts.remove(0));
         }
 
         merge_pdfs(&pdf_parts).map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))
@@ -202,6 +248,10 @@ impl PdfConverter {
 /// first file. Its pages move into the page tree of the first file. The
 /// catalog and the page tree of the next files are then unreferenced and
 /// removed.
+///
+/// Chromium writes the targets of `#anchor` links to the `/Dests` dictionary
+/// of the catalog. The names of all files go into one dictionary. A name that
+/// is already taken gets a new name, and the links of its file follow.
 fn merge_pdfs(parts: &[Vec<u8>]) -> Result<Vec<u8>, lopdf::Error> {
     use lopdf::{Dictionary, Document, Object};
 
@@ -210,10 +260,33 @@ fn merge_pdfs(parts: &[Vec<u8>]) -> Result<Vec<u8>, lopdf::Error> {
 
     let mut base = Document::load_mem(&parts[0])?;
     let root_pages = base.catalog()?.get(b"Pages")?.as_reference()?;
+    let mut dests = catalog_dests(&base).unwrap_or_default();
 
     for part in &parts[1..] {
         let mut other = Document::load_mem(part)?;
         other.renumber_objects_with(base.max_id + 1);
+        if let Some(theirs) = catalog_dests(&other) {
+            let mut renames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (name, target) in theirs.iter() {
+                let mut new = name.clone();
+                let mut n = 0;
+                while dests.has(&new) {
+                    n += 1;
+                    new = [name.as_slice(), format!("~{n}").as_bytes()].concat();
+                }
+                if new != *name {
+                    renames.push((name.clone(), new.clone()));
+                }
+                dests.set(new, target.clone());
+            }
+            if !renames.is_empty() {
+                for obj in other.objects.values_mut() {
+                    if let Object::Dictionary(d) = obj {
+                        rename_dests(d, &renames);
+                    }
+                }
+            }
+        }
         let page_ids: Vec<lopdf::ObjectId> = other.get_pages().into_values().collect();
 
         // Copy inherited attributes to the page before it gets a new parent.
@@ -249,10 +322,43 @@ fn merge_pdfs(parts: &[Vec<u8>]) -> Result<Vec<u8>, lopdf::Error> {
         }
     }
 
+    if !dests.is_empty() {
+        let id = base.add_object(Object::Dictionary(dests));
+        base.catalog_mut()?.set("Dests", Object::Reference(id));
+    }
     base.prune_objects();
     let mut buf = Vec::new();
     base.save_to(&mut buf)?;
     Ok(buf)
+}
+
+/// The `/Dests` dictionary of the catalog (named link targets).
+fn catalog_dests(doc: &lopdf::Document) -> Option<lopdf::Dictionary> {
+    use lopdf::Object;
+    match doc.catalog().ok()?.get(b"Dests").ok()? {
+        Object::Dictionary(d) => Some(d.clone()),
+        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    }
+}
+
+/// Rename the destination names in a link or a GoTo action.
+fn rename_dests(d: &mut lopdf::Dictionary, renames: &[(Vec<u8>, Vec<u8>)]) {
+    use lopdf::Object;
+    let is_goto = d.get(b"S").ok().and_then(|s| s.as_name().ok()) == Some(b"GoTo".as_slice());
+    for key in [b"Dest".as_slice(), b"D".as_slice()] {
+        if key == b"D" && !is_goto {
+            continue;
+        }
+        if let Ok(Object::Name(old)) = d.get(key) {
+            if let Some((_, new)) = renames.iter().find(|(o, _)| o == old) {
+                d.set(key, Object::Name(new.clone()));
+            }
+        }
+    }
+    if let Ok(Object::Dictionary(action)) = d.get_mut(b"A") {
+        rename_dests(action, renames);
+    }
 }
 
 // ---------------------------------------------------------------------------

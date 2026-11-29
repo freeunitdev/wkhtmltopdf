@@ -552,3 +552,115 @@ fn multiple_inputs() {
         );
     }
 }
+
+#[test]
+fn page_numbers_count_all_inputs() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_html(dir.path(), "a.html", &pages_html(2, "A"));
+    let b = write_html(dir.path(), "b.html", &pages_html(3, "B"));
+    let out = dir.path().join("out.pdf");
+    let o = run(&[
+        "--footer-right",
+        "N[page]/[topage]E",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let texts = page_texts(&out);
+    assert_eq!(texts.len(), 5);
+    for (i, t) in texts.iter().enumerate() {
+        assert!(t.contains(&format!("N{}/5E", i + 1)), "page {}: {t}", i + 1);
+    }
+}
+
+#[test]
+fn file_url_input() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in x.html", "<p>FILEURLTEXT</p>");
+    let url = format!("file://{}", input.to_str().unwrap().replace(' ', "%20"));
+    let out = dir.path().join("out.pdf");
+    let o = run(&[&url, out.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(pdf_text(&out).contains("FILEURLTEXT"));
+}
+
+#[test]
+fn encoding_keeps_anchor_links_inside() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let html = "<a href=\"#end\">go</a><div style=\"height:2000px\"></div><h1 id=\"end\">END</h1>";
+    let input = write_html(dir.path(), "in.html", html);
+    let pdf = convert(dir.path(), &["--encoding", "UTF-8"], &input);
+    let doc = load(&pdf);
+    let mut external = 0;
+    for obj in doc.objects.values() {
+        if let Ok(d) = obj.as_dict() {
+            if d.get(b"Subtype").ok().and_then(|s| s.as_name().ok()) == Some(b"Link") {
+                let uri = d
+                    .get(b"A")
+                    .ok()
+                    .and_then(|a| a.as_dict().ok())
+                    .map_or(false, |a| a.has(b"URI"));
+                external += uri as usize;
+            }
+        }
+    }
+    assert_eq!(external, 0, "anchor link became an external URI");
+    // The copy must not stay next to the original.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".wkhtmltopdf-"))
+        .collect();
+    assert!(left.is_empty(), "temp copy left: {left:?}");
+}
+
+#[test]
+fn merged_inputs_keep_anchor_links() {
+    if !chrome_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The same anchor name in both files.
+    let html = "<a href=\"#end\">go</a><div style=\"height:2000px\"></div><h1 id=\"end\">END</h1>";
+    let a = write_html(dir.path(), "a.html", html);
+    let b = write_html(dir.path(), "b.html", html);
+    let out = dir.path().join("out.pdf");
+    let o = run(&[
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc = load(&out);
+    let dests = match doc.catalog().unwrap().get(b"Dests").unwrap() {
+        lopdf::Object::Reference(id) => doc.get_dictionary(*id).unwrap().clone(),
+        lopdf::Object::Dictionary(d) => d.clone(),
+        other => panic!("Dests: {other:?}"),
+    };
+    let mut names = Vec::new();
+    for obj in doc.objects.values() {
+        if let Ok(d) = obj.as_dict() {
+            if d.get(b"Subtype").ok().and_then(|s| s.as_name().ok()) == Some(b"Link") {
+                let name = d.get(b"Dest").unwrap().as_name().unwrap().to_vec();
+                assert!(
+                    dests.has(&name),
+                    "no destination {:?}",
+                    String::from_utf8_lossy(&name)
+                );
+                names.push(name);
+            }
+        }
+    }
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1], "both files use one name");
+}

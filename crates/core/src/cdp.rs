@@ -131,9 +131,21 @@ impl<W: Write> CdpClient<W> {
     /// Wait for the event `method` of `session` and return its `params`.
     /// Events that arrived during earlier calls count too.
     pub fn wait_event(&mut self, method: &str, session: Option<&str>) -> Result<Value, CdpError> {
+        self.wait_event_where(method, session, |_| true)
+    }
+
+    /// Like [`wait_event`](Self::wait_event), but only an event whose
+    /// `params` satisfy `accept` counts. Other events stay queued.
+    pub fn wait_event_where(
+        &mut self,
+        method: &str,
+        session: Option<&str>,
+        accept: impl Fn(&Value) -> bool,
+    ) -> Result<Value, CdpError> {
         let matches = |msg: &Value| {
             msg.get("method").and_then(Value::as_str) == Some(method)
                 && msg.get("sessionId").and_then(Value::as_str) == session
+                && accept(msg.get("params").unwrap_or(&Value::Null))
         };
         if let Some(pos) = self.events.iter().position(matches) {
             let msg = self.events.remove(pos).expect("event index");
@@ -260,6 +272,29 @@ mod tests {
         c.call("Page.navigate", json!({}), Some("S1")).unwrap();
         let ev = c.wait_event("Page.loadEventFired", Some("S1")).unwrap();
         assert_eq!(ev["n"], 1);
+    }
+
+    #[test]
+    fn event_is_filtered_by_params() {
+        let mut c = fake(
+            |cmd| {
+                vec![
+                    r#"{"method":"Page.lifecycleEvent","sessionId":"S1","params":{"loaderId":"old"}}"#
+                        .into(),
+                    r#"{"method":"Page.lifecycleEvent","sessionId":"S1","params":{"loaderId":"new"}}"#
+                        .into(),
+                    format!(r#"{{"id":{},"result":{{}}}}"#, id(cmd)),
+                ]
+            },
+            Duration::from_secs(5),
+        );
+        c.call("Page.navigate", json!({}), Some("S1")).unwrap();
+        let ev = c
+            .wait_event_where("Page.lifecycleEvent", Some("S1"), |p| {
+                p["loaderId"] == "new"
+            })
+            .unwrap();
+        assert_eq!(ev["loaderId"], "new");
     }
 
     #[test]

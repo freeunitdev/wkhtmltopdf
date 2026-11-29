@@ -1,7 +1,9 @@
 //! Page-break tests for tables with a repeated header (`<thead>`).
 //!
-//! Each fixture is rendered by the legacy `wkhtmltopdf` binary (patched
-//! QtWebKit).  The word boxes on each page come from `pdftotext -bbox`
+//! Each fixture is rendered by the `wkhtmltopdf` binary from `$PATH` (or
+//! `WKHTMLTOPDF_BINARY`) with its default backend. The legacy binary needs
+//! the patched QtWebKit for these tests. The Chromium backend repeats
+//! `<thead>` by itself.  The word boxes on each page come from `pdftotext -bbox`
 //! (poppler-utils).  The tests check two layout faults:
 //!
 //! * words that overlap on one page (the repeated header painted over cell
