@@ -68,13 +68,15 @@ If the library is not available, the backend functions return `RenderError::Back
 ### `chrome`
 
 The `chrome.rs` module starts the browser as a child process.
-It uses `--headless=new --print-to-pdf` for PDF and `--headless=new --screenshot` for images.
+For images, it uses `--headless=new --screenshot`.
 The `CHROME_PATH` variable gives the path to the browser.
 If `CHROME_PATH` is not set, the module looks for `chromium`, `chromium-browser`, `google-chrome-stable`, and `google-chrome` on `PATH`.
 
-The `--print-to-pdf` flag has no parameters for paper size, margins, scale, headers, or footers.
-Thus this backend ignores most PDF options.
-The plan is to send these options to Chromium through the Chrome DevTools Protocol (`Page.printToPDF`).
+For PDF, the browser starts with `--remote-debugging-pipe`.
+The `cdp.rs` module sends Chrome DevTools Protocol commands on file descriptor 3 and reads the replies on file descriptor 4.
+The page settings go to `Page.printToPDF`.
+The `header_footer.rs` module makes the Chromium header and footer templates.
+The `charset.rs` module applies `--encoding` to a file without `<meta charset>`.
 See the status table in [migration.md](migration.md#current-status).
 
 ### `printpdf`

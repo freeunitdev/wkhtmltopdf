@@ -20,3 +20,7 @@ wkhtmltopdf-pdf = { path = "../pdf" }
 wkhtmltopdf-image = { path = "../image" }
 wkhtmltopdf-settings = { path = "../settings" }
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+lopdf = "0.42.0"
+tempfile = "3"

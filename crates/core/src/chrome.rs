@@ -3,13 +3,17 @@
 //! This module provides [`ChromeRenderer`], a [`Renderer`] implementation that
 //! uses a locally installed Chrome or Chromium binary in headless mode.
 //!
-//! It also provides [`chrome_print_to_pdf`] which uses Chrome's built-in
-//! `--print-to-pdf` flag to produce high-fidelity PDF output directly.
+//! It also provides [`chrome_print_to_pdf`], which drives Chromium through
+//! the DevTools protocol ([`crate::cdp`]) and calls `Page.printToPDF`.
 
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::cdp::{CdpClient, CdpError};
 use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 
 /// Locate the Chrome / Chromium binary.
@@ -109,15 +113,9 @@ impl Renderer for ChromeRenderer {
         let mut cmd = Command::new(&chrome);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
-            .arg(format!(
-                "--screenshot={}",
-                screenshot_path.display()
-            ))
+            .arg(format!("--screenshot={}", screenshot_path.display()))
             .arg("--window-size=1280,960")
-            .arg(format!(
-                "--virtual-time-budget={}",
-                self.js_delay
-            ))
+            .arg(format!("--virtual-time-budget={}", self.js_delay))
             .arg("--hide-scrollbars");
 
         if self.no_sandbox {
@@ -151,12 +149,14 @@ impl Renderer for ChromeRenderer {
 }
 
 // ---------------------------------------------------------------------------
-// ChromePdfRenderer – PDF output via Chrome's --print-to-pdf
+// PDF output via the DevTools protocol (Page.printToPDF)
 // ---------------------------------------------------------------------------
 
-/// Settings for Chrome's `--print-to-pdf` output.
+/// Settings for `Page.printToPDF`.
+#[derive(Debug, Clone)]
 pub struct ChromePdfOptions {
-    /// Page width/height in inches (Chrome uses inches for print dimensions).
+    /// Portrait page width/height in inches. For landscape output, keep the
+    /// portrait values and set `landscape`: Chromium rotates the page.
     pub page_width_inches: f64,
     pub page_height_inches: f64,
     /// Margins in inches.
@@ -168,12 +168,55 @@ pub struct ChromePdfOptions {
     pub print_background: bool,
     /// Whether to render in landscape orientation.
     pub landscape: bool,
-    /// JS delay in milliseconds (virtual-time-budget).
+    /// Wall-clock delay in milliseconds after the load event.
     pub js_delay: u32,
-    /// Disable the GPU sandbox (for container environments).
+    /// Disable the Chromium sandbox (for container environments).
     pub no_sandbox: bool,
     /// Whether to generate a tagged (accessible) PDF.
     pub generate_tagged_pdf: bool,
+    /// Use the `print` CSS media type. If false, the page is printed with
+    /// the `screen` media type, as wkhtmltopdf 0.12 does.
+    pub print_media_type: bool,
+    /// Wait until `window.status` has this value before printing.
+    pub window_status: Option<String>,
+    /// Encoding for local pages without a charset (`--encoding`).
+    pub default_encoding: Option<String>,
+    /// `--zoom`: content scale factor.
+    pub zoom: f64,
+    /// Shrink the page as Qt WebKit does (`--enable-smart-shrinking`).
+    pub smart_shrinking: bool,
+    /// Chromium header template (see [`crate::header_footer`]).
+    pub header_template: Option<String>,
+    /// Chromium footer template (see [`crate::header_footer`]).
+    pub footer_template: Option<String>,
+    /// Total time limit for one conversion. When it expires, the
+    /// Chromium process group is killed. The default is 60 seconds. The
+    /// environment variable `WKHTMLTOPDF_CHROME_TIMEOUT` (seconds) changes it.
+    pub timeout: Duration,
+    /// Print every page on its own with fixed page numbers (see
+    /// [`PageNumbering`]). Used when several inputs share one numbering.
+    pub numbering: Option<PageNumbering>,
+}
+
+/// Page numbers of one input inside a document built from several inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageNumbering {
+    /// Number of the first page of this input in the whole document.
+    pub first: u32,
+    /// Number of pages in the whole document.
+    pub total: u32,
+    /// Number of pages of this input.
+    pub pages: u32,
+}
+
+/// Default time limit: `WKHTMLTOPDF_CHROME_TIMEOUT` seconds, or 60.
+fn default_timeout() -> Duration {
+    let secs = std::env::var("WKHTMLTOPDF_CHROME_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(60);
+    Duration::from_secs(secs)
 }
 
 impl Default for ChromePdfOptions {
@@ -182,7 +225,7 @@ impl Default for ChromePdfOptions {
         Self {
             page_width_inches: 8.27,
             page_height_inches: 11.69,
-            margin_top_inches: 0.39,  // ~10mm
+            margin_top_inches: 0.39, // ~10mm
             margin_bottom_inches: 0.39,
             margin_left_inches: 0.39,
             margin_right_inches: 0.39,
@@ -191,83 +234,543 @@ impl Default for ChromePdfOptions {
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
+            print_media_type: false,
+            window_status: None,
+            default_encoding: None,
+            zoom: 1.0,
+            smart_shrinking: true,
+            header_template: None,
+            footer_template: None,
+            timeout: default_timeout(),
+            numbering: None,
         }
     }
 }
 
-/// Render an HTML page to PDF using Chrome's `--print-to-pdf` flag.
+/// Qt WebKit lays out a printed page `1.25` times wider than the paper
+/// and shrinks it to the paper width. Wider content shrinks up to `2`
+/// times. wkhtmltopdf 0.12 calls this smart shrinking.
+pub const MIN_SHRINK: f64 = 1.25;
+/// The largest shrink factor of smart shrinking.
+pub const MAX_SHRINK: f64 = 2.0;
+/// Range of the `scale` parameter of `Page.printToPDF`.
+const SCALE_RANGE: (f64, f64) = (0.1, 2.0);
+
+/// Width of the printable area in CSS pixels (96 per inch).
+pub fn printable_width_px(opts: &ChromePdfOptions) -> f64 {
+    let paper = if opts.landscape {
+        opts.page_height_inches
+    } else {
+        opts.page_width_inches
+    };
+    ((paper - opts.margin_left_inches - opts.margin_right_inches) * 96.0).max(1.0)
+}
+
+fn zoom_of(opts: &ChromePdfOptions) -> f64 {
+    if opts.zoom.is_finite() && opts.zoom > 0.0 {
+        opts.zoom
+    } else {
+        1.0
+    }
+}
+
+/// Viewport width for the smart shrinking layout, in CSS pixels.
+pub fn layout_width_px(opts: &ChromePdfOptions) -> f64 {
+    (printable_width_px(opts) * MIN_SHRINK / zoom_of(opts)).round()
+}
+
+/// The `scale` for `Page.printToPDF` and an optional warning.
 ///
-/// This bypasses the `printpdf`-based renderer entirely and delegates to
-/// Chrome's high-fidelity Blink rendering engine for full CSS3, JS, and
-/// web-font support.
-pub fn chrome_print_to_pdf(
-    input: &HtmlInput,
+/// `content_width_px` is the document width (`scrollWidth`) in the
+/// smart shrinking layout. It is `None` when smart shrinking is off.
+pub fn print_scale(
     opts: &ChromePdfOptions,
-) -> Result<Vec<u8>, RenderError> {
-    let chrome = find_chrome()?;
-    let url = input.to_url_string();
+    content_width_px: Option<f64>,
+) -> (f64, Option<String>) {
+    let zoom = zoom_of(opts);
+    let shrink = match content_width_px {
+        Some(w) if opts.smart_shrinking => {
+            (zoom * w / printable_width_px(opts)).clamp(MIN_SHRINK, MAX_SHRINK)
+        }
+        _ => 1.0,
+    };
+    let scale = zoom / shrink;
+    let clamped = scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1);
+    let warning = (clamped != scale).then(|| {
+        format!(
+            "Warning: page scale {scale:.3} (--zoom {zoom}) is out of the range \
+             {}-{}, using {clamped}",
+            SCALE_RANGE.0, SCALE_RANGE.1
+        )
+    });
+    (clamped, warning)
+}
 
-    let tmp_dir = tempfile::tempdir()
-        .map_err(|e| RenderError::Io(std::io::Error::other(format!("tmpdir: {e}"))))?;
-    let pdf_path = tmp_dir.path().join("output.pdf");
+/// Build the parameters of `Page.printToPDF`.
+pub fn print_to_pdf_params(opts: &ChromePdfOptions) -> Value {
+    use crate::header_footer::EMPTY_TEMPLATE;
+    let bands = opts.header_template.is_some() || opts.footer_template.is_some();
+    let mut params = json!({
+        "paperWidth": opts.page_width_inches,
+        "paperHeight": opts.page_height_inches,
+        "landscape": opts.landscape,
+        "marginTop": opts.margin_top_inches,
+        "marginBottom": opts.margin_bottom_inches,
+        "marginLeft": opts.margin_left_inches,
+        "marginRight": opts.margin_right_inches,
+        "printBackground": opts.print_background,
+        "displayHeaderFooter": bands,
+        "generateTaggedPDF": opts.generate_tagged_pdf,
+        // CSS `@page { size }` wins over the switches, so templates that
+        // already use CSS keep their page size.
+        "preferCSSPageSize": true,
+    });
+    if bands {
+        // Without a template Chromium prints its own band (title, date),
+        // so a missing band gets an empty template.
+        params["headerTemplate"] = json!(opts.header_template.as_deref().unwrap_or(EMPTY_TEMPLATE));
+        params["footerTemplate"] = json!(opts.footer_template.as_deref().unwrap_or(EMPTY_TEMPLATE));
+    }
+    params
+}
 
-    let mut cmd = Command::new(&chrome);
+/// A running Chromium. Dropping it kills the whole process group.
+struct Browser {
+    child: Child,
+    log: PathBuf,
+    _profile: tempfile::TempDir,
+    _work: tempfile::TempDir,
+}
+
+impl Browser {
+    /// Last lines of the Chromium stderr, for error messages.
+    fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = &lines[lines.len().saturating_sub(5)..];
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\nChromium log:\n{}", tail.join("\n"))
+        }
+    }
+
+    /// Wait until the browser exits, at most `limit`.
+    fn wait_exit(&mut self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: kill(2) with a negative pid sends a signal to the process
+        // group that `launch` created for this child.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start Chromium with `--remote-debugging-pipe` on descriptors 3 and 4.
+#[cfg(unix)]
+fn launch(
+    chrome: &Path,
+    opts: &ChromePdfOptions,
+    deadline: Instant,
+) -> Result<(Browser, CdpClient<std::io::PipeWriter>), RenderError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let profile = tempfile::tempdir().map_err(RenderError::Io)?;
+    let work = tempfile::tempdir().map_err(RenderError::Io)?;
+    let log = work.path().join("chromium.log");
+    let log_file = std::fs::File::create(&log).map_err(RenderError::Io)?;
+
+    // Chromium reads commands from fd 3 and writes replies to fd 4.
+    let (child_in, parent_out) = std::io::pipe().map_err(RenderError::Io)?;
+    let (parent_in, child_out) = std::io::pipe().map_err(RenderError::Io)?;
+    let r = child_in.as_raw_fd();
+    let w = child_out.as_raw_fd();
+
+    let mut cmd = Command::new(chrome);
     cmd.arg("--headless=new")
+        .arg("--remote-debugging-pipe")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
         .arg("--disable-gpu")
-        .arg(format!("--print-to-pdf={}", pdf_path.display()))
-        .arg("--no-pdf-header-footer")
-        .arg(format!(
-            "--virtual-time-budget={}",
-            opts.js_delay
-        ))
-        .arg("--hide-scrollbars");
-
-    if opts.print_background {
-        cmd.arg("--print-to-pdf-no-header");
-    }
-
-    if opts.landscape {
-        // Chrome doesn't have a direct --landscape flag; we swap w/h.
-    }
-
+        .arg("--hide-scrollbars")
+        .arg(format!("--user-data-dir={}", profile.path().display()));
     if opts.no_sandbox {
         cmd.arg("--no-sandbox");
     }
+    cmd.arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log_file);
 
-    if opts.generate_tagged_pdf {
-        cmd.arg("--generate-tagged-pdf");
+    // SAFETY: the closure runs in the child between fork and exec. It calls
+    // only async-signal-safe functions (fcntl, dup2, close, setpgid).
+    unsafe {
+        cmd.pre_exec(move || {
+            // Move both ends above fd 10 first, so that dup2 to 3 cannot
+            // overwrite the other end.
+            let r2 = libc::fcntl(r, libc::F_DUPFD, 10);
+            let w2 = libc::fcntl(w, libc::F_DUPFD, 10);
+            if r2 < 0 || w2 < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(r2);
+            libc::close(w2);
+            // Own process group: one kill() stops all Chromium processes.
+            if libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
-    cmd.arg(&url);
-
-    let output = cmd.output().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         RenderError::BackendUnavailable(format!(
             "failed to run Chrome at '{}': {e}",
             chrome.display()
         ))
     })?;
+    drop(child_in);
+    drop(child_out);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RenderError::RenderFailed(format!(
-            "Chrome --print-to-pdf exited with {}: {stderr}",
-            output.status
-        )));
+    let browser = Browser {
+        child,
+        log,
+        _profile: profile,
+        _work: work,
+    };
+    Ok((browser, CdpClient::new(parent_out, parent_in, deadline)))
+}
+
+#[cfg(not(unix))]
+fn launch(
+    _chrome: &Path,
+    _opts: &ChromePdfOptions,
+    _deadline: Instant,
+) -> Result<(Browser, CdpClient<std::io::PipeWriter>), RenderError> {
+    Err(RenderError::BackendUnavailable(
+        "the chrome PDF backend needs a Unix system (DevTools pipe)".into(),
+    ))
+}
+
+/// Run the CDP commands for one page and return the PDF bytes.
+fn print_with_cdp<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    url: &str,
+    opts: &ChromePdfOptions,
+    deadline: Instant,
+) -> Result<Vec<Vec<u8>>, CdpError> {
+    let targets = cdp.call("Target.getTargets", json!({}), None)?;
+    let page = targets["targetInfos"]
+        .as_array()
+        .and_then(|t| t.iter().find(|i| i["type"] == "page"))
+        .and_then(|i| i["targetId"].as_str())
+        .map(str::to_string);
+    let target_id = match page {
+        Some(id) => id,
+        None => cdp.call("Target.createTarget", json!({ "url": "about:blank" }), None)?["targetId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol("no targetId from Chromium".into()))?
+            .to_string(),
+    };
+    let attached = cdp.call(
+        "Target.attachToTarget",
+        json!({ "targetId": target_id, "flatten": true }),
+        None,
+    )?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("no sessionId from Chromium".into()))?
+        .to_string();
+    let s = Some(session.as_str());
+
+    cdp.call("Page.enable", json!({}), s)?;
+    cdp.call(
+        "Page.setLifecycleEventsEnabled",
+        json!({ "enabled": true }),
+        s,
+    )?;
+    if !opts.print_media_type {
+        // wkhtmltopdf 0.12 renders with the screen media type.
+        cdp.call(
+            "Emulation.setEmulatedMedia",
+            json!({ "media": "screen" }),
+            s,
+        )?;
     }
 
-    // Read the generated PDF.
-    let mut pdf_bytes = Vec::new();
-    std::fs::File::open(&pdf_path)
-        .and_then(|mut f| f.read_to_end(&mut pdf_bytes))
-        .map_err(RenderError::Io)?;
+    if opts.smart_shrinking {
+        // Lay out the page as wide as Qt WebKit does, to measure it.
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": layout_width_px(opts) as i64,
+                "height": 960,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            s,
+        )?;
+    }
 
-    if pdf_bytes.len() < 4 || &pdf_bytes[..4] != b"%PDF" {
-        return Err(RenderError::RenderFailed(
+    let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
+    if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
+        return Err(CdpError::Command {
+            method: "Page.navigate".into(),
+            message: format!("failed to load {url}: {err}"),
+        });
+    }
+    // The `load` event of this navigation. A `load` of the start page
+    // (about:blank) has another loaderId and does not count.
+    match nav["loaderId"].as_str() {
+        Some(loader) => {
+            cdp.wait_event_where("Page.lifecycleEvent", s, |p| {
+                p["name"] == "load" && p["loaderId"] == loader
+            })?;
+        }
+        None => {
+            cdp.wait_event("Page.loadEventFired", s)?;
+        }
+    }
+
+    let delay = Duration::from_millis(opts.js_delay as u64);
+    let left = deadline.saturating_duration_since(Instant::now());
+    std::thread::sleep(delay.min(left));
+
+    if let Some(status) = &opts.window_status {
+        loop {
+            let r = cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": "window.status", "returnByValue": true }),
+                s,
+            )?;
+            if r["result"]["value"].as_str() == Some(status.as_str()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(CdpError::Timeout(format!("window.status = {status:?}")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let content_width = if opts.smart_shrinking {
+        let r = cdp.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "Math.max(document.documentElement.scrollWidth, \
+                               document.body ? document.body.scrollWidth : 0)",
+                "returnByValue": true,
+            }),
+            s,
+        )?;
+        cdp.call("Emulation.clearDeviceMetricsOverride", json!({}), s)?;
+        r["result"]["value"].as_f64()
+    } else {
+        None
+    };
+    let (scale, warning) = print_scale(opts, content_width);
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let mut params = print_to_pdf_params(opts);
+    params["scale"] = json!(scale);
+    let Some(n) = opts.numbering else {
+        return Ok(vec![print_page(cdp, params, s)?]);
+    };
+    // Chromium numbers the pages of one print job. For a document built
+    // from several inputs, print each page with fixed numbers.
+    let mut pages = Vec::with_capacity(n.pages as usize);
+    for k in 0..n.pages {
+        let mut p = params.clone();
+        p["pageRanges"] = json!((k + 1).to_string());
+        for key in ["headerTemplate", "footerTemplate"] {
+            if let Some(t) = p[key].as_str() {
+                p[key] = json!(fill_page_vars(t, n.first + k, n.total));
+            }
+        }
+        pages.push(print_page(cdp, p, s)?);
+    }
+    Ok(pages)
+}
+
+fn print_page<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    params: Value,
+    session: Option<&str>,
+) -> Result<Vec<u8>, CdpError> {
+    let pdf = cdp.call("Page.printToPDF", params, session)?;
+    let data = pdf["data"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("Page.printToPDF returned no data".into()))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| CdpError::Protocol(format!("invalid base64 PDF: {e}")))?;
+    if bytes.len() < 4 || &bytes[..4] != b"%PDF" {
+        return Err(CdpError::Protocol(
             "Chrome produced an invalid PDF (missing %PDF header)".into(),
         ));
     }
+    Ok(bytes)
+}
 
-    Ok(pdf_bytes)
+/// Return true if the element `tag` (text from `<` to `>`) has `class` in
+/// its `class` attribute.
+fn tag_has_class(tag: &str, class: &str) -> bool {
+    let Some(i) = tag.find("class=") else {
+        return false;
+    };
+    let rest = &tag[i + 6..];
+    let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return false;
+    };
+    rest[1..]
+        .split(q)
+        .next()
+        .is_some_and(|v| v.split_whitespace().any(|c| c == class))
+}
+
+/// Replace the content of the `pageNumber` and `totalPages` elements of a
+/// Chromium template with fixed numbers.
+pub fn fill_page_vars(template: &str, page: u32, total: u32) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(lt) = rest.find('<') {
+        let Some(gt) = rest[lt..].find('>') else {
+            break;
+        };
+        let end = lt + gt + 1;
+        let tag = &rest[lt..end];
+        let (value, class) = if tag_has_class(tag, "pageNumber") {
+            (Some(page), "pageNumber")
+        } else if tag_has_class(tag, "totalPages") {
+            (Some(total), "totalPages")
+        } else {
+            (None, "")
+        };
+        if value.is_some() {
+            // Chromium fills every element with these classes itself, so
+            // the class is renamed and the number is written as text.
+            out.push_str(&rest[..lt]);
+            out.push_str(&tag.replacen(class, &format!("wk-{class}"), 1));
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+        if let (Some(v), Some(close)) = (value, rest.find("</")) {
+            out.push_str(&v.to_string());
+            rest = &rest[close..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Return true if a Chromium template shows the page number or the page
+/// count.
+pub fn uses_page_vars(template: &str) -> bool {
+    template.contains("pageNumber") || template.contains("totalPages")
+}
+
+/// Print a warning once per process when fontconfig has no font with
+/// Cyrillic letters. Without such a font Chromium prints Russian text as
+/// empty boxes. If `fc-list` is missing, there is no warning.
+fn warn_if_no_cyrillic_fonts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(out) = std::process::Command::new("fc-list")
+            .args([":lang=ru", "family"])
+            .output()
+        else {
+            return;
+        };
+        if out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace) {
+            eprintln!(
+                "Warning: no fonts with Cyrillic letters found (fc-list :lang=ru is empty). \
+                 Install fonts-dejavu-core or fonts-liberation2."
+            );
+        }
+    });
+}
+
+/// Render an HTML page to PDF with Chromium through the DevTools protocol.
+///
+/// The function starts one Chromium, sends `Page.printToPDF` and stops the
+/// browser. On a timeout or an error, the Chromium process group is killed.
+pub fn chrome_print_to_pdf(
+    input: &HtmlInput,
+    opts: &ChromePdfOptions,
+) -> Result<Vec<u8>, RenderError> {
+    let mut opts = opts.clone();
+    opts.numbering = None;
+    let mut pages = print_pages(input, &opts)?;
+    Ok(pages.remove(0))
+}
+
+/// Like [`chrome_print_to_pdf`], but print every page into its own PDF with
+/// the page numbers of `opts.numbering`.
+pub fn chrome_print_numbered(
+    input: &HtmlInput,
+    opts: &ChromePdfOptions,
+) -> Result<Vec<Vec<u8>>, RenderError> {
+    print_pages(input, opts)
+}
+
+fn print_pages(input: &HtmlInput, opts: &ChromePdfOptions) -> Result<Vec<Vec<u8>>, RenderError> {
+    let chrome = find_chrome()?;
+    warn_if_no_cyrillic_fonts();
+    let deadline = Instant::now() + opts.timeout;
+    let (mut browser, mut cdp) = launch(&chrome, opts, deadline)?;
+
+    // `--encoding`: print a copy of the page with a charset declaration.
+    // The copy is deleted when `_copy` goes out of scope.
+    let mut _copy = None;
+    let input = match (input, &opts.default_encoding) {
+        (HtmlInput::File(path), Some(enc)) => {
+            match crate::charset::copy_with_charset(path, enc).map_err(RenderError::Io)? {
+                Some(copy) => {
+                    let copy_input = HtmlInput::File(copy.path().to_path_buf());
+                    _copy = Some(copy);
+                    copy_input
+                }
+                None => input.clone(),
+            }
+        }
+        _ => input.clone(),
+    };
+
+    let result = print_with_cdp(&mut cdp, &input.to_url_string(), opts, deadline);
+    match result {
+        Ok(pages) => {
+            // Ask for a clean exit. Chromium can close the pipe before it
+            // replies, so the result of this call is not important.
+            let _ = cdp.call("Browser.close", json!({}), None);
+            browser.wait_exit(Duration::from_secs(5));
+            Ok(pages)
+        }
+        // The Chromium log helps only when the browser stopped or hung.
+        Err(e @ (CdpError::Closed(_) | CdpError::Timeout(_))) => Err(RenderError::RenderFailed(
+            format!("{e}{}", browser.log_tail()),
+        )),
+        Err(e) => Err(RenderError::RenderFailed(e.to_string())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +780,103 @@ pub fn chrome_print_to_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_params_carry_page_settings() {
+        let opts = ChromePdfOptions {
+            landscape: true,
+            print_background: false,
+            margin_top_inches: 1.5,
+            ..ChromePdfOptions::default()
+        };
+        let p = print_to_pdf_params(&opts);
+        assert_eq!(p["paperWidth"], 8.27);
+        assert_eq!(p["paperHeight"], 11.69);
+        assert_eq!(p["landscape"], true);
+        assert_eq!(p["marginTop"], 1.5);
+        assert_eq!(p["printBackground"], false);
+        assert_eq!(p["generateTaggedPDF"], false);
+        assert_eq!(p["preferCSSPageSize"], true);
+        assert_eq!(p["displayHeaderFooter"], false);
+        assert!(p.get("headerTemplate").is_none());
+    }
+
+    fn scale_of(opts: ChromePdfOptions, width: Option<f64>) -> f64 {
+        print_scale(&opts, width).0
+    }
+
+    #[test]
+    fn printable_width_follows_orientation() {
+        let a4 = ChromePdfOptions::default();
+        assert!((printable_width_px(&a4) - (8.27 - 0.78) * 96.0).abs() < 0.01);
+        let land = ChromePdfOptions {
+            landscape: true,
+            ..ChromePdfOptions::default()
+        };
+        assert!((printable_width_px(&land) - (11.69 - 0.78) * 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn smart_shrinking_scale() {
+        let o = ChromePdfOptions::default();
+        let w = printable_width_px(&o);
+        // A narrow page shrinks by the minimum factor.
+        assert!((scale_of(o.clone(), Some(w)) - 0.8).abs() < 1e-9);
+        // A page 1.6 times wider than the paper shrinks by 1.6.
+        assert!((scale_of(o.clone(), Some(w * 1.6)) - 1.0 / 1.6).abs() < 1e-9);
+        // Very wide pages stop at the maximum factor.
+        assert!((scale_of(o.clone(), Some(w * 5.0)) - 0.5).abs() < 1e-9);
+        // The layout viewport is 1.25 times the printable width.
+        assert!((layout_width_px(&o) - (w * 1.25).round()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_and_shrinking() {
+        let o = ChromePdfOptions {
+            zoom: 0.82,
+            ..ChromePdfOptions::default()
+        };
+        let w = printable_width_px(&o);
+        assert!((scale_of(o.clone(), Some(w / 0.82)) - 0.82 / 1.25).abs() < 1e-9);
+        let off = ChromePdfOptions {
+            zoom: 0.5,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        assert!((scale_of(off, Some(w * 3.0)) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scale_out_of_range_is_clamped() {
+        let big = ChromePdfOptions {
+            zoom: 5.0,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        let (scale, warning) = print_scale(&big, None);
+        assert_eq!(scale, 2.0);
+        assert!(warning.unwrap().contains("out of the range"));
+        let small = ChromePdfOptions {
+            zoom: 0.05,
+            smart_shrinking: false,
+            ..ChromePdfOptions::default()
+        };
+        assert_eq!(print_scale(&small, None).0, 0.1);
+        let ok = ChromePdfOptions::default();
+        assert!(print_scale(&ok, None).1.is_none());
+    }
+
+    #[test]
+    fn print_params_carry_bands() {
+        let opts = ChromePdfOptions {
+            footer_template: Some("<b>F</b>".into()),
+            ..ChromePdfOptions::default()
+        };
+        let p = print_to_pdf_params(&opts);
+        assert_eq!(p["displayHeaderFooter"], true);
+        assert_eq!(p["footerTemplate"], "<b>F</b>");
+        assert_eq!(p["headerTemplate"], "<span></span>");
+    }
 
     #[test]
     fn chrome_pdf_options_default_is_a4() {
@@ -292,5 +892,17 @@ mod tests {
         let result = find_chrome();
         std::env::remove_var("CHROME_PATH");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn page_vars_are_filled() {
+        let t = "<span class=\"pageNumber\"></span>/<span class=\"x totalPages\"></span> \
+                 <b>p</b>";
+        assert_eq!(
+            fill_page_vars(t, 7, 12),
+            "<span class=\"wk-pageNumber\">7</span>/<span class=\"x wk-totalPages\">12</span> <b>p</b>"
+        );
+        assert!(uses_page_vars(t));
+        assert!(!uses_page_vars("<b>x</b>"));
     }
 }

@@ -83,38 +83,77 @@ impl PdfConverter {
 // ---------------------------------------------------------------------------
 
 impl PdfConverter {
-    /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
-    fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{ChromePdfOptions, HtmlInput, chrome_print_to_pdf};
-
-        let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
-        let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
-        let margin_bottom_mm = unit_real_to_mm(&self.global.margin.bottom);
-        let margin_left_mm = unit_real_to_mm(&self.global.margin.left);
-        let margin_right_mm = unit_real_to_mm(&self.global.margin.right);
-
-        // Convert mm → inches for Chrome (1 inch = 25.4 mm).
+    /// Build the `Page.printToPDF` settings for one page object.
+    fn chrome_options(&self, object: &PdfObject) -> wkhtmltopdf_core::ChromePdfOptions {
+        // Portrait size: Chromium rotates the page itself when `landscape`
+        // is set. `page_dimensions_mm` swaps the sides, so it is not used
+        // here (a second rotation would give a portrait page).
+        let (page_w_mm, page_h_mm) = named_page_size_mm(&self.global);
         let mm_to_in = |mm: f32| mm as f64 / 25.4;
+        let margin = |m: &UnitReal| mm_to_in(unit_real_to_mm(m));
 
-        let opts = ChromePdfOptions {
+        wkhtmltopdf_core::ChromePdfOptions {
             page_width_inches: mm_to_in(page_w_mm),
             page_height_inches: mm_to_in(page_h_mm),
-            margin_top_inches: mm_to_in(margin_top_mm),
-            margin_bottom_inches: mm_to_in(margin_bottom_mm),
-            margin_left_inches: mm_to_in(margin_left_mm),
-            margin_right_inches: mm_to_in(margin_right_mm),
-            print_background: true,
+            margin_top_inches: margin(&self.global.margin.top),
+            margin_bottom_inches: margin(&self.global.margin.bottom),
+            margin_left_inches: margin(&self.global.margin.left),
+            margin_right_inches: margin(&self.global.margin.right),
+            print_background: object.web.background,
             landscape: matches!(self.global.orientation, Orientation::Landscape),
-            js_delay: self
-                .objects
-                .first()
-                .map(|o| o.load.js_delay)
-                .unwrap_or(200),
-            no_sandbox: false,
-            generate_tagged_pdf: false,
+            js_delay: object.load.js_delay,
+            print_media_type: object.load.print_media_type,
+            window_status: object.load.window_status.clone(),
+            default_encoding: object.web.default_encoding.clone(),
+            zoom: object.load.zoom,
+            smart_shrinking: object.web.enable_intelligent_shrinking,
+            ..wkhtmltopdf_core::ChromePdfOptions::default()
+        }
+    }
+
+    /// Build the Chromium header and footer templates for one page object.
+    fn chrome_bands(
+        &self,
+        object: &PdfObject,
+    ) -> Result<(Option<String>, Option<String>), ConvertError> {
+        use wkhtmltopdf_core::header_footer::{template, Band, Edge, Margins};
+
+        let m = &self.global.margin;
+        let margins = Margins {
+            top: unit_real_to_mm(&m.top),
+            bottom: unit_real_to_mm(&m.bottom),
+            left: unit_real_to_mm(&m.left),
+            right: unit_real_to_mm(&m.right),
+        };
+        fn band(hf: &HeaderFooter) -> Band<'_> {
+            Band {
+                left: hf.left.as_deref(),
+                center: hf.center.as_deref(),
+                right: hf.right.as_deref(),
+                html: hf.html_url.as_deref(),
+                font_name: &hf.font_name,
+                font_size: hf.font_size,
+                line: hf.line,
+                spacing_mm: hf.spacing,
+            }
+        }
+        let encoding = object.web.default_encoding.as_deref();
+        let header = template(&band(&object.header), Edge::Header, margins, encoding);
+        let footer = template(&band(&object.footer), Edge::Footer, margins, encoding);
+        Ok((
+            header.map_err(ConvertError::Render)?,
+            footer.map_err(ConvertError::Render)?,
+        ))
+    }
+
+    /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
+    fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
+        use wkhtmltopdf_core::header_footer::local_path;
+        use wkhtmltopdf_core::{
+            chrome_print_numbered, chrome_print_to_pdf, uses_page_vars, HtmlInput, PageNumbering,
         };
 
-        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
+        let mut jobs: Vec<(HtmlInput, wkhtmltopdf_core::ChromePdfOptions)> = Vec::new();
 
         for object in &self.objects {
             // Skip TOC objects for Chrome backend (Chrome renders real HTML).
@@ -129,55 +168,196 @@ impl PdfConverter {
 
             let input = if page_src.starts_with("http://") || page_src.starts_with("https://") {
                 HtmlInput::Url(page_src)
+            } else if page_src.starts_with("file://") {
+                HtmlInput::File(local_path(&page_src).map_err(ConvertError::Render)?)
             } else {
                 HtmlInput::File(page_src.into())
             };
 
-            let pdf_bytes = chrome_print_to_pdf(&input, &opts)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
-
-            pdf_parts.push(pdf_bytes);
+            let (header_template, footer_template) = self.chrome_bands(object)?;
+            let opts = wkhtmltopdf_core::ChromePdfOptions {
+                header_template,
+                footer_template,
+                ..self.chrome_options(object)
+            };
+            jobs.push((input, opts));
         }
 
-        if pdf_parts.is_empty() {
+        if jobs.is_empty() {
             return Err(ConvertError::Render(
                 "no pages to convert: add at least one PdfObject with a page URL".into(),
             ));
         }
 
-        // If there's only one part, return it directly.
-        if pdf_parts.len() == 1 {
-            return Ok(pdf_parts.into_iter().next().unwrap());
+        let render = |e: wkhtmltopdf_core::RenderError| ConvertError::Render(e.to_string());
+        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
+        for (input, opts) in &jobs {
+            pdf_parts.push(chrome_print_to_pdf(input, opts).map_err(render)?);
         }
 
-        // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0]).map_err(|e| {
-            ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-        })?;
-
-        for part in &pdf_parts[1..] {
-            let other = lopdf::Document::load_mem(part).map_err(|e| {
-                ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-            })?;
-            // Merge pages from `other` into `base_doc`.
-            let other_pages: Vec<lopdf::ObjectId> = other
-                .page_iter()
-                .collect();
-            for &page_id in &other_pages {
-                if let Ok(page_obj) = other.get_object(page_id) {
-                    base_doc.add_object(page_obj.clone());
+        // Chromium counts the pages of each input from 1. With several
+        // inputs, `[page]` and `[topage]` must count the whole document, so
+        // the inputs with these variables are printed again with fixed
+        // page numbers.
+        if jobs.len() > 1 {
+            let uses = |o: &wkhtmltopdf_core::ChromePdfOptions| {
+                [&o.header_template, &o.footer_template]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| uses_page_vars(t))
+            };
+            if jobs.iter().any(|(_, o)| uses(o)) {
+                let counts = pdf_parts
+                    .iter()
+                    .map(|p| lopdf::Document::load_mem(p).map(|d| d.get_pages().len() as u32))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| ConvertError::Render(format!("count pages: {e}")))?;
+                let total: u32 = counts.iter().sum();
+                let mut first = 1;
+                for (i, (input, opts)) in jobs.iter().enumerate() {
+                    if uses(opts) {
+                        let opts = wkhtmltopdf_core::ChromePdfOptions {
+                            numbering: Some(PageNumbering {
+                                first,
+                                total,
+                                pages: counts[i],
+                            }),
+                            ..opts.clone()
+                        };
+                        let pages = chrome_print_numbered(input, &opts).map_err(render)?;
+                        pdf_parts[i] = merge_pdfs(&pages)
+                            .map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))?;
+                    }
+                    first += counts[i];
                 }
             }
         }
 
-        let mut buf: Vec<u8> = Vec::new();
-        base_doc
-            .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| {
-                ConvertError::Render(format!("failed to save merged Chrome PDF: {e}"))
-            })?;
+        // If there's only one part, return it directly.
+        if pdf_parts.len() == 1 {
+            return Ok(pdf_parts.remove(0));
+        }
 
-        Ok(buf)
+        merge_pdfs(&pdf_parts).map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))
+    }
+}
+
+/// Join several PDF files into one, in order.
+///
+/// The objects of each next file get new numbers after the objects of the
+/// first file. Its pages move into the page tree of the first file. The
+/// catalog and the page tree of the next files are then unreferenced and
+/// removed.
+///
+/// Chromium writes the targets of `#anchor` links to the `/Dests` dictionary
+/// of the catalog. The names of all files go into one dictionary. A name that
+/// is already taken gets a new name, and the links of its file follow.
+fn merge_pdfs(parts: &[Vec<u8>]) -> Result<Vec<u8>, lopdf::Error> {
+    use lopdf::{Dictionary, Document, Object};
+
+    /// Attributes that a page can inherit from its page tree node.
+    const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+    let mut base = Document::load_mem(&parts[0])?;
+    let root_pages = base.catalog()?.get(b"Pages")?.as_reference()?;
+    let mut dests = catalog_dests(&base).unwrap_or_default();
+
+    for part in &parts[1..] {
+        let mut other = Document::load_mem(part)?;
+        other.renumber_objects_with(base.max_id + 1);
+        if let Some(theirs) = catalog_dests(&other) {
+            let mut renames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (name, target) in theirs.iter() {
+                let mut new = name.clone();
+                let mut n = 0;
+                while dests.has(&new) {
+                    n += 1;
+                    new = [name.as_slice(), format!("~{n}").as_bytes()].concat();
+                }
+                if new != *name {
+                    renames.push((name.clone(), new.clone()));
+                }
+                dests.set(new, target.clone());
+            }
+            if !renames.is_empty() {
+                for obj in other.objects.values_mut() {
+                    if let Object::Dictionary(d) = obj {
+                        rename_dests(d, &renames);
+                    }
+                }
+            }
+        }
+        let page_ids: Vec<lopdf::ObjectId> = other.get_pages().into_values().collect();
+
+        // Copy inherited attributes to the page before it gets a new parent.
+        let mut pages: Vec<(lopdf::ObjectId, Dictionary)> = Vec::new();
+        for id in page_ids {
+            let mut page = other.get_dictionary(id)?.clone();
+            let mut parent = page.get(b"Parent").and_then(Object::as_reference).ok();
+            while let Some(pid) = parent {
+                let node = other.get_dictionary(pid)?;
+                for key in INHERITED {
+                    if !page.has(key) {
+                        if let Ok(v) = node.get(key) {
+                            page.set(key, v.clone());
+                        }
+                    }
+                }
+                parent = node.get(b"Parent").and_then(Object::as_reference).ok();
+            }
+            page.set("Parent", Object::Reference(root_pages));
+            pages.push((id, page));
+        }
+
+        base.max_id = other.max_id;
+        base.objects.extend(other.objects);
+        let tree = base.get_dictionary_mut(root_pages)?;
+        let mut kids = tree.get(b"Kids")?.as_array()?.clone();
+        let count = tree.get(b"Count")?.as_i64()? + pages.len() as i64;
+        kids.extend(pages.iter().map(|(id, _)| Object::Reference(*id)));
+        tree.set("Kids", kids);
+        tree.set("Count", count);
+        for (id, page) in pages {
+            base.objects.insert(id, Object::Dictionary(page));
+        }
+    }
+
+    if !dests.is_empty() {
+        let id = base.add_object(Object::Dictionary(dests));
+        base.catalog_mut()?.set("Dests", Object::Reference(id));
+    }
+    base.prune_objects();
+    let mut buf = Vec::new();
+    base.save_to(&mut buf)?;
+    Ok(buf)
+}
+
+/// The `/Dests` dictionary of the catalog (named link targets).
+fn catalog_dests(doc: &lopdf::Document) -> Option<lopdf::Dictionary> {
+    use lopdf::Object;
+    match doc.catalog().ok()?.get(b"Dests").ok()? {
+        Object::Dictionary(d) => Some(d.clone()),
+        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    }
+}
+
+/// Rename the destination names in a link or a GoTo action.
+fn rename_dests(d: &mut lopdf::Dictionary, renames: &[(Vec<u8>, Vec<u8>)]) {
+    use lopdf::Object;
+    let is_goto = d.get(b"S").ok().and_then(|s| s.as_name().ok()) == Some(b"GoTo".as_slice());
+    for key in [b"Dest".as_slice(), b"D".as_slice()] {
+        if key == b"D" && !is_goto {
+            continue;
+        }
+        if let Ok(Object::Name(old)) = d.get(key) {
+            if let Some((_, new)) = renames.iter().find(|(o, _)| o == old) {
+                d.set(key, Object::Name(new.clone()));
+            }
+        }
+    }
+    if let Ok(Object::Dictionary(action)) = d.get_mut(b"A") {
+        rename_dests(action, renames);
     }
 }
 
@@ -1386,6 +1566,155 @@ fn escape_xml_attr(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PDF with `n` pages; page `i` shows the text `P<i>` and inherits
+    /// its MediaBox from the page tree.
+    fn small_pdf(prefix: &str, n: usize) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let mut kids = Vec::new();
+        for i in 1..=n {
+            let text = format!("BT /F1 24 Tf 50 700 Td ({prefix}{i}) Tj ET");
+            let content = doc.add_object(Stream::new(dictionary! {}, text.into_bytes()));
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            kids.push(Object::Reference(page));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => n as i64,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn merge_pdfs_keeps_all_pages_in_order() {
+        let merged = merge_pdfs(&[small_pdf("A", 2), small_pdf("B", 3)]).unwrap();
+        let doc = lopdf::Document::load_mem(&merged).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 5);
+        let texts: Vec<String> = pages
+            .keys()
+            .map(|n| doc.extract_text(&[*n]).unwrap().trim().to_string())
+            .collect();
+        assert_eq!(texts, ["A1", "A2", "B1", "B2", "B3"]);
+        // The pages of the second file keep the inherited MediaBox.
+        for id in pages.values() {
+            let mb = doc
+                .get_dictionary(*id)
+                .unwrap()
+                .get(b"MediaBox")
+                .ok()
+                .cloned();
+            let mb = mb.or_else(|| {
+                let parent = doc.get_dictionary(*id).unwrap().get(b"Parent").unwrap();
+                let parent = doc.get_dictionary(parent.as_reference().unwrap()).unwrap();
+                parent.get(b"MediaBox").ok().cloned()
+            });
+            assert_eq!(mb.unwrap().as_array().unwrap()[3].as_i64().unwrap(), 400);
+        }
+        // Only one catalog and one page tree are left.
+        let count = |t: &[u8]| {
+            doc.objects
+                .values()
+                .filter(|o| {
+                    o.as_dict()
+                        .ok()
+                        .and_then(|d| d.get(b"Type").ok())
+                        .and_then(|t| t.as_name().ok())
+                        == Some(t)
+                })
+                .count()
+        };
+        assert_eq!(count(b"Catalog"), 1);
+        assert_eq!(count(b"Pages"), 1);
+    }
+
+    fn chrome_opts(global: PdfGlobal) -> wkhtmltopdf_core::ChromePdfOptions {
+        let conv = PdfConverter::new(global);
+        conv.chrome_options(&PdfObject::default())
+    }
+
+    #[test]
+    fn chrome_options_a4_portrait() {
+        let o = chrome_opts(PdfGlobal::default());
+        assert!((o.page_width_inches - 8.27).abs() < 0.01);
+        assert!((o.page_height_inches - 11.69).abs() < 0.01);
+        assert!(!o.landscape);
+    }
+
+    #[test]
+    fn chrome_options_landscape_keeps_portrait_size() {
+        let mut g = PdfGlobal::default();
+        g.size.page_size = PageSize::A3;
+        g.orientation = Orientation::Landscape;
+        let o = chrome_opts(g);
+        // Portrait size plus the flag: Chromium rotates only once.
+        assert!((o.page_width_inches - 297.0 / 25.4).abs() < 0.01);
+        assert!((o.page_height_inches - 420.0 / 25.4).abs() < 0.01);
+        assert!(o.landscape);
+    }
+
+    #[test]
+    fn chrome_options_custom_size_and_margins() {
+        let mut g = PdfGlobal::default();
+        g.size.width = Some(UnitReal {
+            value: 100.0,
+            unit: Unit::Millimeter,
+        });
+        g.size.height = Some(UnitReal {
+            value: 15.0,
+            unit: Unit::Centimeter,
+        });
+        g.margin.top = UnitReal {
+            value: 40.0,
+            unit: Unit::Millimeter,
+        };
+        g.margin.left = UnitReal {
+            value: 1.0,
+            unit: Unit::Inch,
+        };
+        let o = chrome_opts(g);
+        assert!((o.page_width_inches - 100.0 / 25.4).abs() < 0.001);
+        assert!((o.page_height_inches - 150.0 / 25.4).abs() < 0.001);
+        assert!((o.margin_top_inches - 40.0 / 25.4).abs() < 0.001);
+        assert!((o.margin_left_inches - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn chrome_options_follow_page_object() {
+        let conv = PdfConverter::new(PdfGlobal::default());
+        let mut obj = PdfObject::default();
+        obj.web.background = false;
+        obj.web.default_encoding = Some("windows-1251".into());
+        obj.load.print_media_type = true;
+        obj.load.js_delay = 700;
+        obj.load.window_status = Some("ready".into());
+        let o = conv.chrome_options(&obj);
+        assert!(!o.print_background);
+        assert!(o.print_media_type);
+        assert_eq!(o.js_delay, 700);
+        assert_eq!(o.window_status.as_deref(), Some("ready"));
+        assert_eq!(o.default_encoding.as_deref(), Some("windows-1251"));
+        assert!(!o.generate_tagged_pdf);
+    }
 
     #[test]
     fn pdf_converter_new_has_no_objects() {

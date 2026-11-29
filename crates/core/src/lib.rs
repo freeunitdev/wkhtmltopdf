@@ -5,12 +5,18 @@
 //! [`renderer`] module, which contains the [`renderer::Renderer`] trait and
 //! the [`renderer::HeadlessRenderer`] implementation.
 
-pub mod renderer;
+pub mod cdp;
+pub mod charset;
 pub mod chrome;
+pub mod header_footer;
+pub mod renderer;
 pub mod webkit;
+pub use chrome::{
+    chrome_print_numbered, chrome_print_to_pdf, uses_page_vars, ChromePdfOptions, ChromeRenderer,
+    PageNumbering,
+};
 pub use renderer::{HeadlessRenderer, HtmlInput, RenderError, RenderedPage, Renderer};
-pub use chrome::{ChromeRenderer, ChromePdfOptions, chrome_print_to_pdf};
-pub use webkit::{WebkitPdfOptions, WebkitRenderer, webkit_print_to_pdf};
+pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 
 #[cfg(feature = "qt-webkit")]
 pub(crate) mod qt_webkit;
