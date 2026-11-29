@@ -54,6 +54,7 @@ pub fn chrome_ready() -> bool {
 /// Run `wkhtmltopdf --backend chrome <args>`.
 pub fn run(args: &[&str]) -> Output {
     Command::new(bin())
+        .env(MARK, mark_value())
         .arg("--backend")
         .arg("chrome")
         .args(args)
@@ -207,27 +208,53 @@ pub fn fonts(pdf: &Path) -> Vec<(String, bool)> {
     out
 }
 
-/// Number of Chromium processes that are still alive (from /proc).
+/// Environment variable that marks the processes of this test run.
+/// Chromium inherits it from `wkhtmltopdf`.
+pub const MARK: &str = "WKHTMLTOPDF_TEST_RUN";
+
+pub fn mark_value() -> String {
+    std::process::id().to_string()
+}
+
+/// Number of Chromium processes of this test run that are still alive
+/// (from /proc). A process counts if its name starts with `chrom`, it is
+/// not a zombie, and it has the run mark or shares a process group with a
+/// marked process (the environment of a sandboxed child can be
+/// unreadable). Chromium of other programs on the host does not count.
 pub fn chromium_processes() -> usize {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return 0;
     };
-    dir.filter_map(Result::ok)
+    let mark = format!("{MARK}={}", mark_value());
+    // (pgid, marked) of each live Chromium process.
+    let procs: Vec<(String, bool)> = dir
+        .filter_map(Result::ok)
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
                 .chars()
                 .all(|c| c.is_ascii_digit())
         })
-        .filter(|e| {
-            let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
-            // Field 3 of /proc/<pid>/stat is the state. Zombies do not count.
-            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-            let zombie = stat
-                .rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
-            comm.trim().starts_with("chrom") && !zombie
+        .filter_map(|e| {
+            let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
+            if !comm.trim().starts_with("chrom") {
+                return None;
+            }
+            // After the name in /proc/<pid>/stat: state, ppid, pgrp.
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+            if f.next()? == "Z" {
+                return None;
+            }
+            let pgid = f.nth(1)?.to_string();
+            let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
+            let marked = env.split(|&b| b == 0).any(|v| v == mark.as_bytes());
+            Some((pgid, marked))
         })
+        .collect();
+    procs
+        .iter()
+        .filter(|(pgid, marked)| *marked || procs.iter().any(|(g, m)| *m && g == pgid))
         .count()
 }
 

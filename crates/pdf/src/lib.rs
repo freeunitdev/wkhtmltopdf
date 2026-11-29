@@ -138,6 +138,13 @@ impl PdfConverter {
             }
         }
         let encoding = object.web.default_encoding.as_deref();
+        // Chromium has no default encoding for remote pages, so a bad label
+        // is checked here even when no file uses it.
+        if let Some(enc) = encoding.filter(|e| !wkhtmltopdf_core::charset::valid_label(e)) {
+            return Err(ConvertError::Render(format!(
+                "invalid encoding name '{enc}'"
+            )));
+        }
         let header = template(&band(&object.header), Edge::Header, margins, encoding);
         let footer = template(&band(&object.footer), Edge::Footer, margins, encoding);
         Ok((
@@ -148,7 +155,6 @@ impl PdfConverter {
 
     /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::header_footer::local_path;
         use wkhtmltopdf_core::{
             chrome_print_numbered, chrome_print_to_pdf, uses_page_vars, HtmlInput, PageNumbering,
         };
@@ -166,13 +172,7 @@ impl PdfConverter {
                 None => continue,
             };
 
-            let input = if page_src.starts_with("http://") || page_src.starts_with("https://") {
-                HtmlInput::Url(page_src)
-            } else if page_src.starts_with("file://") {
-                HtmlInput::File(local_path(&page_src).map_err(ConvertError::Render)?)
-            } else {
-                HtmlInput::File(page_src.into())
-            };
+            let input = chrome_input(page_src)?;
 
             let (header_template, footer_template) = self.chrome_bands(object)?;
             let opts = wkhtmltopdf_core::ChromePdfOptions {
@@ -368,7 +368,7 @@ fn rename_dests(d: &mut lopdf::Dictionary, renames: &[(Vec<u8>, Vec<u8>)]) {
 impl PdfConverter {
     /// Render all page objects using the native WebKit engine.
     fn convert_webkit(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{HtmlInput, WebkitPdfOptions, webkit_print_to_pdf};
+        use wkhtmltopdf_core::{webkit_print_to_pdf, HtmlInput, WebkitPdfOptions};
 
         let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
         let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
@@ -384,11 +384,7 @@ impl PdfConverter {
             margin_left_mm: margin_left_mm as f64,
             margin_right_mm: margin_right_mm as f64,
             print_backgrounds: true,
-            js_delay_ms: self
-                .objects
-                .first()
-                .map(|o| o.load.js_delay)
-                .unwrap_or(200),
+            js_delay_ms: self.objects.first().map(|o| o.load.js_delay).unwrap_or(200),
         };
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
@@ -426,9 +422,8 @@ impl PdfConverter {
         }
 
         // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0]).map_err(|e| {
-            ConvertError::Render(format!("failed to parse WebKit PDF output: {e}"))
-        })?;
+        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0])
+            .map_err(|e| ConvertError::Render(format!("failed to parse WebKit PDF output: {e}")))?;
 
         for part in &pdf_parts[1..] {
             let other = lopdf::Document::load_mem(part).map_err(|e| {
@@ -445,9 +440,7 @@ impl PdfConverter {
         let mut buf: Vec<u8> = Vec::new();
         base_doc
             .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| {
-                ConvertError::Render(format!("failed to save merged WebKit PDF: {e}"))
-            })?;
+            .map_err(|e| ConvertError::Render(format!("failed to save merged WebKit PDF: {e}")))?;
 
         Ok(buf)
     }
@@ -903,8 +896,38 @@ fn current_date_string() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The chrome backend input for a page: an `http(s)://` URL, a `file://`
+/// URL or a local path. Another scheme (`ftp://`) is an error. Without
+/// this check it becomes a missing local file.
+fn chrome_input(page_src: String) -> Result<wkhtmltopdf_core::HtmlInput, ConvertError> {
+    use wkhtmltopdf_core::header_footer::local_path;
+    use wkhtmltopdf_core::HtmlInput;
+
+    if page_src.starts_with("http://") || page_src.starts_with("https://") {
+        return Ok(HtmlInput::Url(page_src));
+    }
+    if page_src.starts_with("file://") {
+        return Ok(HtmlInput::File(
+            local_path(&page_src).map_err(ConvertError::Render)?,
+        ));
+    }
+    if let Some((scheme, _)) = page_src.split_once("://") {
+        let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_scheme {
+            return Err(ConvertError::Render(format!(
+                "unsupported URL scheme '{scheme}' in '{page_src}': \
+                 use http://, https://, file:// or a local path"
+            )));
+        }
+    }
+    Ok(HtmlInput::File(page_src.into()))
+}
+
 fn is_leap_year(year: u32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 /// Substitute template variables in a header/footer text string.
@@ -1717,6 +1740,48 @@ mod tests {
     }
 
     #[test]
+    fn chrome_input_schemes() {
+        use wkhtmltopdf_core::HtmlInput;
+        assert!(matches!(
+            chrome_input("https://example.org/a".into()),
+            Ok(HtmlInput::Url(_))
+        ));
+        match chrome_input("file:///tmp/a%20b.html".into()) {
+            Ok(HtmlInput::File(p)) => assert_eq!(p, std::path::Path::new("/tmp/a b.html")),
+            other => panic!("{other:?}"),
+        }
+        // A colon in a file name is not a scheme.
+        assert!(matches!(
+            chrome_input("report:1.html".into()),
+            Ok(HtmlInput::File(_))
+        ));
+        match chrome_input("ftp://host/a.html".into()) {
+            Err(ConvertError::Render(m)) => {
+                assert!(m.contains("unsupported URL scheme 'ftp'"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_encoding_label_is_an_error() {
+        let conv = PdfConverter::new(PdfGlobal::default());
+        let mut obj = PdfObject {
+            page: Some("https://example.org/".into()),
+            ..Default::default()
+        };
+        obj.web.default_encoding = Some("no-such-charset".into());
+        match conv.chrome_bands(&obj) {
+            Err(ConvertError::Render(m)) => {
+                assert!(m.contains("invalid encoding name 'no-such-charset'"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+        obj.web.default_encoding = Some("cp1251".into());
+        assert!(conv.chrome_bands(&obj).is_ok());
+    }
+
+    #[test]
     fn pdf_converter_new_has_no_objects() {
         let conv = PdfConverter::new(PdfGlobal::default());
         assert!(conv.objects.is_empty());
@@ -1731,8 +1796,10 @@ mod tests {
 
     #[test]
     fn pdf_converter_global_returns_settings() {
-        let mut g = PdfGlobal::default();
-        g.document_title = Some("Test".into());
+        let g = PdfGlobal {
+            document_title: Some("Test".into()),
+            ..Default::default()
+        };
         let conv = PdfConverter::new(g);
         assert_eq!(conv.global().document_title.as_deref(), Some("Test"));
     }
@@ -1789,8 +1856,10 @@ mod tests {
 
     #[test]
     fn page_dimensions_landscape_a4() {
-        let mut g = PdfGlobal::default();
-        g.orientation = Orientation::Landscape;
+        let g = PdfGlobal {
+            orientation: Orientation::Landscape,
+            ..Default::default()
+        };
         let (w, h) = page_dimensions_mm(&g);
         // Landscape swaps width and height.
         assert!((w - 297.0).abs() < 0.1);
@@ -1898,8 +1967,10 @@ mod tests {
 
     #[test]
     fn build_band_html_returns_html_when_left_set() {
-        let mut hf = HeaderFooter::default();
-        hf.left = Some("Left text".into());
+        let hf = HeaderFooter {
+            left: Some("Left text".into()),
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,
@@ -1916,8 +1987,10 @@ mod tests {
 
     #[test]
     fn build_band_html_footer_positions_at_bottom() {
-        let mut hf = HeaderFooter::default();
-        hf.right = Some("Footer".into());
+        let hf = HeaderFooter {
+            right: Some("Footer".into()),
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             false,
@@ -1932,9 +2005,11 @@ mod tests {
 
     #[test]
     fn build_band_html_line_adds_border() {
-        let mut hf = HeaderFooter::default();
-        hf.center = Some("Title".into());
-        hf.line = true;
+        let hf = HeaderFooter {
+            center: Some("Title".into()),
+            line: true,
+            ..Default::default()
+        };
         let header = build_band_html(
             &hf,
             true,
@@ -1959,10 +2034,12 @@ mod tests {
 
     #[test]
     fn build_band_html_applies_font_settings() {
-        let mut hf = HeaderFooter::default();
-        hf.left = Some("x".into());
-        hf.font_name = "Times New Roman".into();
-        hf.font_size = 10;
+        let hf = HeaderFooter {
+            left: Some("x".into()),
+            font_name: "Times New Roman".into(),
+            font_size: 10,
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,
@@ -1978,8 +2055,10 @@ mod tests {
 
     #[test]
     fn build_band_html_only_line_produces_output() {
-        let mut hf = HeaderFooter::default();
-        hf.line = true;
+        let hf = HeaderFooter {
+            line: true,
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,

@@ -664,3 +664,73 @@ fn merged_inputs_keep_anchor_links() {
     assert_eq!(names.len(), 2);
     assert_ne!(names[0], names[1], "both files use one name");
 }
+
+#[test]
+fn foreign_chromium_is_not_counted() {
+    // Copies of `sleep` named like Chromium: one of this run, one foreign.
+    let dir = tempfile::tempdir().unwrap();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("sleep");
+    let spawn = |name: &str, marked: bool| {
+        let exe = dir.path().join(name);
+        std::fs::copy(sleep, &exe).unwrap();
+        let mut cmd = std::process::Command::new(&exe);
+        // Each Chromium runs in its own process group, as `launch` does.
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.arg("30").env_remove(MARK);
+        if marked {
+            cmd.env(MARK, mark_value());
+        }
+        cmd.spawn().unwrap()
+    };
+    let mut foreign = spawn("chrome-foreign", false);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let without_own = chromium_processes();
+    let mut own = spawn("chrome-own", true);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let with_own = chromium_processes();
+    for c in [&mut foreign, &mut own] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    assert_eq!(without_own, 0, "a foreign Chromium is counted");
+    assert_eq!(with_own, 1, "a Chromium of this run is not counted");
+}
+
+#[test]
+fn script_redirect_before_load() {
+    if !chrome_ready() {
+        return;
+    }
+    // The script starts a new navigation before `load` of the first
+    // document. The new document has another loaderId.
+    let dir = tempfile::tempdir().unwrap();
+    write_html(
+        dir.path(),
+        "b.html",
+        "<html><body><p>REDIRECTED TEXT</p></body></html>",
+    );
+    let a = write_html(
+        dir.path(),
+        "a.html",
+        "<html><head><script>location.replace('b.html')</script></head>\
+         <body><p>FIRST</p><img src=\"slow.png\"></body></html>",
+    );
+    let out = dir.path().join("out.pdf");
+    let start = std::time::Instant::now();
+    let o = std::process::Command::new(bin())
+        .env("WKHTMLTOPDF_CHROME_TIMEOUT", "20")
+        .env(MARK, mark_value())
+        .args(["--backend", "chrome"])
+        .arg(&a)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(start.elapsed().as_secs() < 15, "took {:?}", start.elapsed());
+    let text = pdf_text(&out);
+    assert!(text.contains("REDIRECTED TEXT"), "{text}");
+    assert_eq!(chromium_processes(), 0);
+}

@@ -44,13 +44,14 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Return true if `name` is a safe encoding label (letters, digits, `-`,
-/// `_`, `.`, `:`).
+/// Return true if `name` is a known encoding label (WHATWG Encoding
+/// Standard) of safe characters only (letters, digits, `-`, `_`, `.`, `:`).
 pub fn valid_label(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        && encoding_rs::Encoding::for_label(name.as_bytes()).is_some()
 }
 
 /// Percent-encode a path for a `file://` URL.
@@ -186,6 +187,8 @@ mod tests {
         assert!(valid_label("windows-1251"));
         assert!(!valid_label("utf-8\"><script>"));
         assert!(!valid_label(""));
+        assert!(!valid_label("no-such-charset"));
+        assert!(valid_label("cp1251"));
     }
 
     #[test]

@@ -233,20 +233,24 @@ fn html_band(src: &str, encoding: Option<&str>) -> Result<String, String> {
     let path = local_path(src)?;
     let bytes =
         std::fs::read(&path).map_err(|e| format!("header-html: {}: {e}", path.display()))?;
-    let text = decode(&bytes, encoding);
+    let text = decode(&bytes, encoding)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     Ok(clean_html(&text, dir))
 }
 
-/// Decode the file with the `--encoding` label. Without the label, or with
-/// an unknown label, the file is read as UTF-8.
-fn decode(bytes: &[u8], encoding: Option<&str>) -> String {
-    let enc = encoding
-        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
+/// Decode the file with the `--encoding` label. Without the label, the file
+/// is read as UTF-8. An unknown label is an error.
+fn decode(bytes: &[u8], encoding: Option<&str>) -> Result<String, String> {
+    let enc = match encoding {
+        None => encoding_rs::UTF_8,
+        Some(l) if crate::charset::valid_label(l) => {
+            encoding_rs::Encoding::for_label(l.as_bytes()).expect("known label")
+        }
+        Some(l) => return Err(format!("invalid encoding name '{l}'")),
+    };
     // A byte order mark wins over the label.
     let (text, _, _) = enc.decode(bytes);
-    text.into_owned()
+    Ok(text.into_owned())
 }
 
 /// Remove scripts and event attributes, map the classes, inline local
@@ -280,6 +284,19 @@ pub fn clean_html(html: &str, base_dir: &Path) -> String {
                 _ => {}
             }
         }
+    });
+    // `subst()` wrote the first page number into `frompage` elements.
+    // Scripts are removed, so the number is written here.
+    let body = replace_content(&body, |_, attrs| {
+        let class = attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("class"))?
+            .1
+            .as_deref()?;
+        class
+            .split_whitespace()
+            .any(|c| c == "frompage")
+            .then(|| "1".to_string())
     });
     format!("{styles}{body}")
 }
@@ -402,49 +419,131 @@ fn remove_elements(html: &str, name: &str) -> String {
     out
 }
 
-type Attrs = Vec<(String, Option<String>)>;
+pub(crate) type Attrs = Vec<(String, Option<String>)>;
+
+/// One piece of an HTML string.
+pub(crate) enum Piece<'a> {
+    /// Text between tags.
+    Text(&'a str),
+    /// A start tag: lowercase name, attributes, self-closing flag.
+    Start(String, Attrs, bool),
+    /// An end tag (lowercase name) with its source text.
+    End(String, &'a str),
+    /// A comment, a declaration or a stray `<`, as in the source.
+    Other(&'a str),
+}
+
+/// Split `html` into text, start tags, end tags and other markup.
+pub(crate) fn pieces(html: &str) -> impl Iterator<Item = Piece<'_>> {
+    let mut rest = html;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let lt = rest.find('<').unwrap_or(rest.len());
+        let (piece, len) = if lt > 0 {
+            (Piece::Text(&rest[..lt]), lt)
+        } else if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(rest.len(), |e| e + 3);
+            (Piece::Other(&rest[..end]), end)
+        } else if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let (name, attrs, self_closing, len) = parse_tag(rest);
+            (Piece::Start(name, attrs, self_closing), len)
+        } else {
+            let end = rest.find('>').map_or(rest.len(), |e| e + 1);
+            let raw = &rest[..end];
+            match raw.strip_prefix("</") {
+                Some(n) => {
+                    let name = n.trim_end_matches('>').trim().to_ascii_lowercase();
+                    (Piece::End(name, raw), end)
+                }
+                None => (Piece::Other(raw), end),
+            }
+        };
+        rest = &rest[len..];
+        Some(piece)
+    })
+}
+
+/// Write a start tag.
+pub(crate) fn write_tag(out: &mut String, name: &str, attrs: &Attrs, self_closing: bool) {
+    out.push('<');
+    out.push_str(name);
+    for (k, v) in attrs {
+        out.push(' ');
+        out.push_str(k);
+        if let Some(v) = v {
+            out.push_str("=\"");
+            out.push_str(&v.replace('"', "&quot;"));
+            out.push('"');
+        }
+    }
+    out.push_str(if self_closing { "/>" } else { ">" });
+}
+
+/// Elements without content and end tag.
+const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Call `f` for each start tag with its name and attributes. If `f`
+/// returns text, the content of the element becomes this text. `f` can
+/// change the attributes of such an element. Nested markup in the old
+/// content is removed with it, so the tags stay paired.
+pub(crate) fn replace_content(
+    html: &str,
+    mut f: impl FnMut(&str, &mut Attrs) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(html.len());
+    // Name of the element whose content is skipped and the depth of
+    // nested elements with the same name.
+    let mut skip: Option<(String, usize)> = None;
+    for piece in pieces(html) {
+        if let Some((name, depth)) = &mut skip {
+            match &piece {
+                Piece::Start(n, _, false) if n == name => *depth += 1,
+                Piece::End(n, raw) if n == name => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        out.push_str(raw);
+                        skip = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match piece {
+            Piece::Text(t) | Piece::End(_, t) | Piece::Other(t) => out.push_str(t),
+            Piece::Start(name, mut attrs, self_closing) => {
+                let text = f(&name, &mut attrs);
+                write_tag(&mut out, &name, &attrs, self_closing);
+                if let Some(text) = text {
+                    if !self_closing && !VOID_ELEMENTS.contains(&name.as_str()) {
+                        out.push_str(&escape(&text));
+                        skip = Some((name, 1));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Call `f` for each start tag and write the tag again with the changed
 /// attributes. Text, end tags, comments and declarations stay as they are.
 fn rewrite_tags(html: &str, mut f: impl FnMut(&str, &mut Attrs)) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        rest = &rest[lt..];
-        if rest.starts_with("<!--") {
-            let end = rest.find("-->").map_or(rest.len(), |e| e + 3);
-            out.push_str(&rest[..end]);
-            rest = &rest[end..];
-            continue;
-        }
-        let starts_name = rest[1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if !starts_name {
-            let end = rest.find('>').map_or(rest.len(), |e| e + 1);
-            out.push_str(&rest[..end]);
-            rest = &rest[end..];
-            continue;
-        }
-        let (name, mut attrs, self_closing, len) = parse_tag(rest);
-        f(&name, &mut attrs);
-        out.push('<');
-        out.push_str(&name);
-        for (k, v) in &attrs {
-            out.push(' ');
-            out.push_str(k);
-            if let Some(v) = v {
-                out.push_str("=\"");
-                out.push_str(&v.replace('"', "&quot;"));
-                out.push('"');
+    for piece in pieces(html) {
+        match piece {
+            Piece::Text(t) | Piece::End(_, t) | Piece::Other(t) => out.push_str(t),
+            Piece::Start(name, mut attrs, self_closing) => {
+                f(&name, &mut attrs);
+                write_tag(&mut out, &name, &attrs, self_closing);
             }
         }
-        out.push_str(if self_closing { "/>" } else { ">" });
-        rest = &rest[len..];
     }
-    out.push_str(rest);
     out
 }
 
@@ -692,6 +791,17 @@ mod tests {
     }
 
     #[test]
+    fn frompage_gets_first_page_number() {
+        let html = "<body>from <span class=\"frompage\">?<b>x</b></span> to \
+                    <span class=\"topage\"></span></body>";
+        let out = clean_html(html, Path::new("/"));
+        assert!(
+            out.starts_with("from <span class=\"frompage\">1</span> to "),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn styles_kept_and_body_extracted() {
         let html = "<html><head><title>T</title><style>.a{color:red}</style></head>\
                     <body style=\"margin:0\"><div class=\"a\">A</div></body></html>";
@@ -733,5 +843,10 @@ mod tests {
             ..band()
         };
         assert!(template(&missing, Edge::Header, M, None).is_err());
+        let err = template(&b, Edge::Header, M, Some("no-such-charset")).unwrap_err();
+        assert!(
+            err.contains("invalid encoding name 'no-such-charset'"),
+            "{err}"
+        );
     }
 }

@@ -14,6 +14,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::cdp::{CdpClient, CdpError};
+use crate::header_footer::{pieces, replace_content, Attrs, Piece};
 use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 
 /// Locate the Chrome / Chromium binary.
@@ -296,13 +297,20 @@ pub fn print_scale(
     };
     let scale = zoom / shrink;
     let clamped = scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1);
-    let warning = (clamped != scale).then(|| {
-        format!(
-            "Warning: page scale {scale:.3} (--zoom {zoom}) is out of the range \
-             {}-{}, using {clamped}",
-            SCALE_RANGE.0, SCALE_RANGE.1
-        )
-    });
+    let warning = if zoom != opts.zoom {
+        Some(format!(
+            "Warning: --zoom {} is not a positive number, using 1",
+            opts.zoom
+        ))
+    } else {
+        (clamped != scale).then(|| {
+            format!(
+                "Warning: page scale {scale:.3} (--zoom {zoom}) is out of the range \
+                 {}-{}, using {clamped}",
+                SCALE_RANGE.0, SCALE_RANGE.1
+            )
+        })
+    };
     (clamped, warning)
 }
 
@@ -539,13 +547,21 @@ fn print_with_cdp<W: std::io::Write>(
     }
     // The `load` event of this navigation. A `load` of the start page
     // (about:blank) has another loaderId and does not count.
-    match nav["loaderId"].as_str() {
-        Some(loader) => {
-            cdp.wait_event_where("Page.lifecycleEvent", s, |p| {
-                p["name"] == "load" && p["loaderId"] == loader
-            })?;
+    match (nav["frameId"].as_str(), nav["loaderId"].as_str()) {
+        (Some(frame), Some(loader)) => {
+            let mut wait = LoadWait::new(frame, loader);
+            loop {
+                let (method, p) = cdp.wait_any(
+                    &["Page.frameNavigated", "Page.lifecycleEvent"],
+                    s,
+                    |m, p| wait.wants(m, p),
+                )?;
+                if wait.done(&method, &p) {
+                    break;
+                }
+            }
         }
-        None => {
+        _ => {
             cdp.wait_event("Page.loadEventFired", s)?;
         }
     }
@@ -595,6 +611,45 @@ fn print_with_cdp<W: std::io::Write>(
     match opts.numbering {
         None => Ok(vec![print_page(cdp, params, s)?]),
         Some(n) => print_numbered(&params, n, |p| print_page(cdp, p, s)),
+    }
+}
+
+/// Waits for the `load` of the main frame. A script can start a new
+/// navigation before `load` (`location.replace`). The new document has
+/// another loaderId, so the expected loaderId follows `Page.frameNavigated`
+/// of the main frame.
+struct LoadWait {
+    frame: String,
+    loader: String,
+}
+
+impl LoadWait {
+    fn new(frame: &str, loader: &str) -> Self {
+        Self {
+            frame: frame.into(),
+            loader: loader.into(),
+        }
+    }
+
+    /// Events of the main frame that can change the state.
+    fn wants(&self, method: &str, p: &Value) -> bool {
+        match method {
+            "Page.frameNavigated" => p["frame"]["id"] == self.frame.as_str(),
+            "Page.lifecycleEvent" => p["frameId"] == self.frame.as_str() && p["name"] == "load",
+            _ => false,
+        }
+    }
+
+    /// Take one event from [`wants`](Self::wants). Return true on the
+    /// `load` of the current document.
+    fn done(&mut self, method: &str, p: &Value) -> bool {
+        if method == "Page.frameNavigated" {
+            if let Some(l) = p["frame"]["loaderId"].as_str() {
+                self.loader = l.into();
+            }
+            return false;
+        }
+        p["loaderId"] == self.loader.as_str()
     }
 }
 
@@ -659,62 +714,51 @@ fn print_page<W: std::io::Write>(
     Ok(bytes)
 }
 
-/// Return true if the element `tag` (text from `<` to `>`) has `class` in
-/// its `class` attribute.
-fn tag_has_class(tag: &str, class: &str) -> bool {
-    let Some(i) = tag.find("class=") else {
-        return false;
-    };
-    let rest = &tag[i + 6..];
-    let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-        return false;
-    };
-    rest[1..]
-        .split(q)
-        .next()
-        .is_some_and(|v| v.split_whitespace().any(|c| c == class))
+/// Chromium fills the elements with these classes in a template.
+const PAGE_CLASSES: [&str; 2] = ["pageNumber", "totalPages"];
+
+/// The first class of `PAGE_CLASSES` in the `class` attribute.
+fn page_class(attrs: &Attrs) -> Option<&'static str> {
+    let value = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("class"))?
+        .1
+        .as_deref()?;
+    PAGE_CLASSES
+        .into_iter()
+        .find(|c| value.split_whitespace().any(|v| v == *c))
 }
 
 /// Replace the content of the `pageNumber` and `totalPages` elements of a
 /// Chromium template with fixed numbers.
 pub fn fill_page_vars(template: &str, page: u32, total: u32) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(lt) = rest.find('<') {
-        let Some(gt) = rest[lt..].find('>') else {
-            break;
-        };
-        let end = lt + gt + 1;
-        let tag = &rest[lt..end];
-        let (value, class) = if tag_has_class(tag, "pageNumber") {
-            (Some(page), "pageNumber")
-        } else if tag_has_class(tag, "totalPages") {
-            (Some(total), "totalPages")
-        } else {
-            (None, "")
-        };
-        if value.is_some() {
-            // Chromium fills every element with these classes itself, so
-            // the class is renamed and the number is written as text.
-            out.push_str(&rest[..lt]);
-            out.push_str(&tag.replacen(class, &format!("wk-{class}"), 1));
-        } else {
-            out.push_str(&rest[..end]);
+    replace_content(template, |_, attrs| {
+        let class = page_class(attrs)?;
+        // Chromium fills every element with these classes itself, so the
+        // class is renamed and the number is written as text.
+        for (k, v) in attrs.iter_mut() {
+            if let (true, Some(v)) = (k.eq_ignore_ascii_case("class"), v) {
+                *v = v
+                    .split_whitespace()
+                    .map(|c| {
+                        if c == class {
+                            format!("wk-{c}")
+                        } else {
+                            c.into()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
         }
-        rest = &rest[end..];
-        if let (Some(v), Some(close)) = (value, rest.find("</")) {
-            out.push_str(&v.to_string());
-            rest = &rest[close..];
-        }
-    }
-    out.push_str(rest);
-    out
+        Some(if class == "pageNumber" { page } else { total }.to_string())
+    })
 }
 
-/// Return true if a Chromium template shows the page number or the page
-/// count.
+/// Return true if a Chromium template has a `pageNumber` or `totalPages`
+/// element.
 pub fn uses_page_vars(template: &str) -> bool {
-    template.contains("pageNumber") || template.contains("totalPages")
+    pieces(template).any(|p| matches!(p, Piece::Start(_, attrs, _) if page_class(&attrs).is_some()))
 }
 
 /// Print a warning once per process when fontconfig has no font with
@@ -895,6 +939,25 @@ mod tests {
     }
 
     #[test]
+    fn bad_zoom_warns_and_uses_one() {
+        for zoom in [0.0, -1.0, f64::NAN] {
+            let o = ChromePdfOptions {
+                zoom,
+                smart_shrinking: false,
+                ..ChromePdfOptions::default()
+            };
+            let (scale, warning) = print_scale(&o, None);
+            assert_eq!(scale, 1.0);
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("not a positive number")),
+                "zoom {zoom}: {warning:?}"
+            );
+        }
+    }
+
+    #[test]
     fn print_params_carry_bands() {
         let opts = ChromePdfOptions {
             footer_template: Some("<b>F</b>".into()),
@@ -988,5 +1051,64 @@ mod tests {
         );
         assert!(uses_page_vars(t));
         assert!(!uses_page_vars("<b>x</b>"));
+    }
+
+    #[test]
+    fn page_var_with_nested_markup_keeps_tags_paired() {
+        let t = "<span class=\"pageNumber\"><b>0</b> <span>x</span></span> of <i>n</i>";
+        assert_eq!(
+            fill_page_vars(t, 3, 9),
+            "<span class=\"wk-pageNumber\">3</span> of <i>n</i>"
+        );
+    }
+
+    #[test]
+    fn other_attributes_with_class_text_are_not_page_vars() {
+        let t = "<span data-class=\"pageNumber\">a</span><p id=\"totalPages\">pageNumber</p>";
+        assert_eq!(fill_page_vars(t, 1, 2), t);
+        assert!(!uses_page_vars(t));
+    }
+
+    #[test]
+    fn void_page_var_element_keeps_following_content() {
+        let t = "<img class=\"pageNumber\"><b>p</b>";
+        assert_eq!(
+            fill_page_vars(t, 1, 2),
+            "<img class=\"wk-pageNumber\"><b>p</b>"
+        );
+    }
+
+    fn navigated(id: &str, loader: &str) -> Value {
+        json!({ "frame": { "id": id, "loaderId": loader } })
+    }
+
+    fn load(frame: &str, loader: &str) -> Value {
+        json!({ "frameId": frame, "loaderId": loader, "name": "load" })
+    }
+
+    #[test]
+    fn load_wait_follows_script_navigation() {
+        let mut w = LoadWait::new("F", "L1");
+        let nav = "Page.frameNavigated";
+        let life = "Page.lifecycleEvent";
+        // A child frame and other lifecycle events do not count.
+        assert!(!w.wants(nav, &navigated("child", "C1")));
+        assert!(!w.wants(
+            life,
+            &json!({ "frameId": "F", "loaderId": "L1", "name": "DOMContentLoaded" })
+        ));
+        // The script replaced the document before `load`.
+        assert!(w.wants(nav, &navigated("F", "L2")));
+        assert!(!w.done(nav, &navigated("F", "L2")));
+        assert!(w.wants(life, &load("F", "L1")));
+        assert!(!w.done(life, &load("F", "L1")));
+        assert!(w.done(life, &load("F", "L2")));
+    }
+
+    #[test]
+    fn load_wait_without_navigation() {
+        let mut w = LoadWait::new("F", "L1");
+        assert!(!w.done("Page.lifecycleEvent", &load("F", "blank")));
+        assert!(w.done("Page.lifecycleEvent", &load("F", "L1")));
     }
 }

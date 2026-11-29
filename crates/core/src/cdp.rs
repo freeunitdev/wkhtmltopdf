@@ -142,19 +142,35 @@ impl<W: Write> CdpClient<W> {
         session: Option<&str>,
         accept: impl Fn(&Value) -> bool,
     ) -> Result<Value, CdpError> {
+        self.wait_any(&[method], session, |_, p| accept(p))
+            .map(|(_, params)| params)
+    }
+
+    /// Wait for the first event of `session` with a method from `methods`
+    /// whose method and `params` satisfy `accept`. Return the method and
+    /// the `params`. Other events stay queued.
+    pub fn wait_any(
+        &mut self,
+        methods: &[&str],
+        session: Option<&str>,
+        accept: impl Fn(&str, &Value) -> bool,
+    ) -> Result<(String, Value), CdpError> {
         let matches = |msg: &Value| {
-            msg.get("method").and_then(Value::as_str) == Some(method)
-                && msg.get("sessionId").and_then(Value::as_str) == session
-                && accept(msg.get("params").unwrap_or(&Value::Null))
+            msg.get("method").and_then(Value::as_str).is_some_and(|m| {
+                methods.contains(&m) && accept(m, msg.get("params").unwrap_or(&Value::Null))
+            }) && msg.get("sessionId").and_then(Value::as_str) == session
+        };
+        let split = |msg: Value| {
+            let method = msg["method"].as_str().unwrap_or_default().to_string();
+            (method, msg.get("params").cloned().unwrap_or(Value::Null))
         };
         if let Some(pos) = self.events.iter().position(matches) {
-            let msg = self.events.remove(pos).expect("event index");
-            return Ok(msg.get("params").cloned().unwrap_or(Value::Null));
+            return Ok(split(self.events.remove(pos).expect("event index")));
         }
         loop {
-            let msg = self.recv(method)?;
+            let msg = self.recv(methods.join(", ").as_str())?;
             if matches(&msg) {
-                return Ok(msg.get("params").cloned().unwrap_or(Value::Null));
+                return Ok(split(msg));
             }
             if msg.get("method").is_some() {
                 self.events.push_back(msg);
