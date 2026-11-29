@@ -122,6 +122,7 @@ impl Renderer for ChromeRenderer {
         if self.no_sandbox {
             cmd.arg("--no-sandbox");
         }
+        private_xdg_dirs(&mut cmd, tmp_dir.path());
 
         cmd.arg(&url);
 
@@ -388,6 +389,17 @@ impl Drop for Browser {
     }
 }
 
+/// Point the Chromium config and cache directories into `dir`.
+///
+/// By default Chromium writes them under `$HOME/.config` and `$HOME/.cache`,
+/// and puts the crashpad database there. PHP workers often run with a
+/// read-only `HOME` (for example `www-data` with `HOME=/var/www`), and then
+/// Chromium exits at start. `HOME` itself stays as is, so `~/.fonts` works.
+fn private_xdg_dirs(cmd: &mut Command, dir: &Path) {
+    cmd.env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"));
+}
+
 /// Start Chromium with `--remote-debugging-pipe` on descriptors 3 and 4.
 #[cfg(unix)]
 fn launch(
@@ -420,6 +432,7 @@ fn launch(
     if opts.no_sandbox {
         cmd.arg("--no-sandbox");
     }
+    private_xdg_dirs(&mut cmd, work.path());
     cmd.arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -734,3 +734,29 @@ fn script_redirect_before_load() {
     assert!(text.contains("REDIRECTED TEXT"), "{text}");
     assert_eq!(chromium_processes(), 0);
 }
+
+#[test]
+fn read_only_home() {
+    if !chrome_ready() {
+        return;
+    }
+    // PHP workers run as www-data with HOME=/var/www owned by root.
+    // Chromium must not need a writable HOME. /dev/null is not a
+    // directory, so nothing can be created under it, even by root.
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_html(dir.path(), "a.html", "<p>HOME TEXT</p>");
+    let out = dir.path().join("out.pdf");
+    let o = std::process::Command::new(bin())
+        .env("HOME", "/dev/null")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env(MARK, mark_value())
+        .args(["--backend", "chrome"])
+        .arg(&a)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(pdf_text(&out).contains("HOME TEXT"));
+    assert_eq!(chromium_processes(), 0);
+}
