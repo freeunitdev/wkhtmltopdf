@@ -6,6 +6,7 @@
 //! the [`renderer::HeadlessRenderer`] implementation.
 
 pub mod renderer;
+pub mod cdp;
 pub mod chrome;
 pub mod webkit;
 pub use renderer::{HeadlessRenderer, HtmlInput, RenderError, RenderedPage, Renderer};

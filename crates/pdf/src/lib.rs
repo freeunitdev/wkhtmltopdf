@@ -112,6 +112,7 @@ impl PdfConverter {
                 .unwrap_or(200),
             no_sandbox: false,
             generate_tagged_pdf: false,
+            ..ChromePdfOptions::default()
         };
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();

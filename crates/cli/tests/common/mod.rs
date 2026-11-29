@@ -1,0 +1,232 @@
+//! Helpers for the tests that run the `wkhtmltopdf` binary with the chrome
+//! backend and read the PDF.
+//!
+//! The tests need Chromium. If Chromium is missing, they are skipped. If
+//! `WKHTMLTOPDF_REQUIRE_CHROME=1` is set, they fail instead.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use lopdf::{Document, Object};
+
+/// Path of the binary under test.
+pub fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_wkhtmltopdf")
+}
+
+/// Directory with the HTML fixtures of this crate.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn find_in_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+/// Return true if Chromium is available. If it is not available and
+/// `WKHTMLTOPDF_REQUIRE_CHROME=1` is set, panic.
+pub fn chrome_ready() -> bool {
+    let found = match std::env::var("CHROME_PATH") {
+        Ok(p) => Path::new(&p).is_file(),
+        Err(_) => [
+            "chromium",
+            "chromium-browser",
+            "google-chrome-stable",
+            "google-chrome",
+        ]
+        .iter()
+        .any(|n| find_in_path(n)),
+    };
+    if !found {
+        if std::env::var("WKHTMLTOPDF_REQUIRE_CHROME").as_deref() == Ok("1") {
+            panic!("Chromium not found and WKHTMLTOPDF_REQUIRE_CHROME=1 is set");
+        }
+        eprintln!("skip: Chromium not found");
+    }
+    found
+}
+
+/// Run `wkhtmltopdf --backend chrome <args>`.
+pub fn run(args: &[&str]) -> Output {
+    Command::new(bin())
+        .arg("--backend")
+        .arg("chrome")
+        .args(args)
+        .output()
+        .expect("run wkhtmltopdf")
+}
+
+/// Run the binary, assert exit code 0, and return the PDF path.
+pub fn convert(dir: &Path, args: &[&str], input: &Path) -> PathBuf {
+    let out = dir.join("out.pdf");
+    let mut all: Vec<&str> = args.to_vec();
+    all.push(input.to_str().unwrap());
+    all.push(out.to_str().unwrap());
+    let o = run(&all);
+    assert!(
+        o.status.success(),
+        "wkhtmltopdf {all:?} failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    out
+}
+
+/// Write `html` to `dir/name` and return the path.
+pub fn write_html(dir: &Path, name: &str, html: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, html).unwrap();
+    p
+}
+
+/// Text of the PDF from `pdftotext -layout` (poppler-utils).
+pub fn pdf_text(pdf: &Path) -> String {
+    let o = Command::new("pdftotext")
+        .arg("-layout")
+        .arg(pdf)
+        .arg("-")
+        .output()
+        .expect("pdftotext (poppler-utils) is required");
+    assert!(o.status.success(), "pdftotext failed");
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Text of each page, separated by form feeds in `pdftotext` output.
+pub fn page_texts(pdf: &Path) -> Vec<String> {
+    let text = pdf_text(pdf);
+    let mut pages: Vec<String> = text.split('\x0c').map(str::to_string).collect();
+    if pages.last().is_some_and(|p| p.trim().is_empty()) {
+        pages.pop();
+    }
+    pages
+}
+
+/// `pdftotext -bbox` words: (text, xMin, yMin, xMax, yMax) for page 1.
+pub fn first_page_words(pdf: &Path) -> Vec<(String, f64, f64, f64, f64)> {
+    let o = Command::new("pdftotext")
+        .args(["-bbox", "-f", "1", "-l", "1"])
+        .arg(pdf)
+        .arg("-")
+        .output()
+        .expect("pdftotext (poppler-utils) is required");
+    let html = String::from_utf8_lossy(&o.stdout);
+    let attr = |tag: &str, name: &str| -> f64 {
+        let key = format!("{name}=\"");
+        let start = tag.find(&key).unwrap() + key.len();
+        let end = tag[start..].find('"').unwrap();
+        tag[start..start + end].parse().unwrap()
+    };
+    html.split("<word ")
+        .skip(1)
+        .map(|chunk| {
+            let tag_end = chunk.find('>').unwrap();
+            let tag = &chunk[..tag_end];
+            let text_end = chunk.find("</word>").unwrap();
+            (
+                chunk[tag_end + 1..text_end].to_string(),
+                attr(tag, "xMin"),
+                attr(tag, "yMin"),
+                attr(tag, "xMax"),
+                attr(tag, "yMax"),
+            )
+        })
+        .collect()
+}
+
+pub fn load(pdf: &Path) -> Document {
+    Document::load(pdf).expect("parse PDF with lopdf")
+}
+
+fn num(o: &Object) -> f64 {
+    match o {
+        Object::Integer(i) => *i as f64,
+        Object::Real(r) => *r as f64,
+        _ => panic!("not a number: {o:?}"),
+    }
+}
+
+/// Width and height in points of each page (from `/MediaBox`).
+pub fn page_sizes(pdf: &Path) -> Vec<(f64, f64)> {
+    let doc = load(pdf);
+    doc.get_pages()
+        .values()
+        .map(|id| {
+            let page = doc.get_dictionary(*id).unwrap();
+            let mb = page.get(b"MediaBox").unwrap().as_array().unwrap();
+            (num(&mb[2]) - num(&mb[0]), num(&mb[3]) - num(&mb[1]))
+        })
+        .collect()
+}
+
+pub fn assert_size(pdf: &Path, w: f64, h: f64) {
+    for (pw, ph) in page_sizes(pdf) {
+        assert!(
+            (pw - w).abs() <= 1.0 && (ph - h).abs() <= 1.0,
+            "page is {pw} x {ph}, expected {w} x {h}"
+        );
+    }
+}
+
+/// Number of objects with `/Type /<name>` in the file.
+pub fn count_type(pdf: &Path, name: &[u8]) -> usize {
+    let doc = load(pdf);
+    doc.objects
+        .values()
+        .filter(|o| {
+            o.as_dict()
+                .ok()
+                .and_then(|d| d.get(b"Type").ok())
+                .and_then(|t| t.as_name().ok())
+                == Some(name)
+        })
+        .count()
+}
+
+/// Names of the fonts (`/BaseFont`) and whether each one is embedded.
+pub fn fonts(pdf: &Path) -> Vec<(String, bool)> {
+    let doc = load(pdf);
+    let mut out = Vec::new();
+    for o in doc.objects.values() {
+        let Ok(d) = o.as_dict() else { continue };
+        if d.get(b"Type").ok().and_then(|t| t.as_name().ok()) != Some(b"FontDescriptor") {
+            continue;
+        }
+        let name = d
+            .get(b"FontName")
+            .ok()
+            .and_then(|n| n.as_name().ok())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_default();
+        let embedded = d.has(b"FontFile2") || d.has(b"FontFile") || d.has(b"FontFile3");
+        out.push((name, embedded));
+    }
+    out
+}
+
+/// Number of Chromium processes that are still alive (from /proc).
+pub fn chromium_processes() -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    dir.filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        })
+        .filter(|e| {
+            let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+            // Field 3 of /proc/<pid>/stat is the state. Zombies do not count.
+            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+            let zombie = stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+            comm.trim().starts_with("chrom") && !zombie
+        })
+        .count()
+}

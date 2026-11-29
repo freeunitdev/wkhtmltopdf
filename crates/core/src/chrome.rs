@@ -3,13 +3,17 @@
 //! This module provides [`ChromeRenderer`], a [`Renderer`] implementation that
 //! uses a locally installed Chrome or Chromium binary in headless mode.
 //!
-//! It also provides [`chrome_print_to_pdf`] which uses Chrome's built-in
-//! `--print-to-pdf` flag to produce high-fidelity PDF output directly.
+//! It also provides [`chrome_print_to_pdf`], which drives Chromium through
+//! the DevTools protocol ([`crate::cdp`]) and calls `Page.printToPDF`.
 
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::cdp::{CdpClient, CdpError};
 use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 
 /// Locate the Chrome / Chromium binary.
@@ -109,15 +113,9 @@ impl Renderer for ChromeRenderer {
         let mut cmd = Command::new(&chrome);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
-            .arg(format!(
-                "--screenshot={}",
-                screenshot_path.display()
-            ))
+            .arg(format!("--screenshot={}", screenshot_path.display()))
             .arg("--window-size=1280,960")
-            .arg(format!(
-                "--virtual-time-budget={}",
-                self.js_delay
-            ))
+            .arg(format!("--virtual-time-budget={}", self.js_delay))
             .arg("--hide-scrollbars");
 
         if self.no_sandbox {
@@ -151,10 +149,10 @@ impl Renderer for ChromeRenderer {
 }
 
 // ---------------------------------------------------------------------------
-// ChromePdfRenderer – PDF output via Chrome's --print-to-pdf
+// PDF output via the DevTools protocol (Page.printToPDF)
 // ---------------------------------------------------------------------------
 
-/// Settings for Chrome's `--print-to-pdf` output.
+/// Settings for `Page.printToPDF`.
 pub struct ChromePdfOptions {
     /// Page width/height in inches (Chrome uses inches for print dimensions).
     pub page_width_inches: f64,
@@ -168,12 +166,15 @@ pub struct ChromePdfOptions {
     pub print_background: bool,
     /// Whether to render in landscape orientation.
     pub landscape: bool,
-    /// JS delay in milliseconds (virtual-time-budget).
+    /// Wall-clock delay in milliseconds after the load event.
     pub js_delay: u32,
-    /// Disable the GPU sandbox (for container environments).
+    /// Disable the Chromium sandbox (for container environments).
     pub no_sandbox: bool,
     /// Whether to generate a tagged (accessible) PDF.
     pub generate_tagged_pdf: bool,
+    /// Total time limit for one conversion. When it expires, the
+    /// Chromium process group is killed.
+    pub timeout: Duration,
 }
 
 impl Default for ChromePdfOptions {
@@ -182,7 +183,7 @@ impl Default for ChromePdfOptions {
         Self {
             page_width_inches: 8.27,
             page_height_inches: 11.69,
-            margin_top_inches: 0.39,  // ~10mm
+            margin_top_inches: 0.39, // ~10mm
             margin_bottom_inches: 0.39,
             margin_left_inches: 0.39,
             margin_right_inches: 0.39,
@@ -191,83 +192,244 @@ impl Default for ChromePdfOptions {
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
+            timeout: Duration::from_secs(60),
         }
     }
 }
 
-/// Render an HTML page to PDF using Chrome's `--print-to-pdf` flag.
-///
-/// This bypasses the `printpdf`-based renderer entirely and delegates to
-/// Chrome's high-fidelity Blink rendering engine for full CSS3, JS, and
-/// web-font support.
-pub fn chrome_print_to_pdf(
-    input: &HtmlInput,
+/// Build the parameters of `Page.printToPDF`.
+pub fn print_to_pdf_params(opts: &ChromePdfOptions) -> Value {
+    json!({
+        "displayHeaderFooter": false,
+        "printBackground": opts.print_background,
+        "generateTaggedPDF": opts.generate_tagged_pdf,
+    })
+}
+
+/// A running Chromium. Dropping it kills the whole process group.
+struct Browser {
+    child: Child,
+    log: PathBuf,
+    _profile: tempfile::TempDir,
+    _work: tempfile::TempDir,
+}
+
+impl Browser {
+    /// Last lines of the Chromium stderr, for error messages.
+    fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = &lines[lines.len().saturating_sub(5)..];
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\nChromium log:\n{}", tail.join("\n"))
+        }
+    }
+
+    /// Wait until the browser exits, at most `limit`.
+    fn wait_exit(&mut self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: kill(2) with a negative pid sends a signal to the process
+        // group that `launch` created for this child.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start Chromium with `--remote-debugging-pipe` on descriptors 3 and 4.
+#[cfg(unix)]
+fn launch(
+    chrome: &Path,
     opts: &ChromePdfOptions,
-) -> Result<Vec<u8>, RenderError> {
-    let chrome = find_chrome()?;
-    let url = input.to_url_string();
+    deadline: Instant,
+) -> Result<(Browser, CdpClient<std::io::PipeWriter>), RenderError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
 
-    let tmp_dir = tempfile::tempdir()
-        .map_err(|e| RenderError::Io(std::io::Error::other(format!("tmpdir: {e}"))))?;
-    let pdf_path = tmp_dir.path().join("output.pdf");
+    let profile = tempfile::tempdir().map_err(RenderError::Io)?;
+    let work = tempfile::tempdir().map_err(RenderError::Io)?;
+    let log = work.path().join("chromium.log");
+    let log_file = std::fs::File::create(&log).map_err(RenderError::Io)?;
 
-    let mut cmd = Command::new(&chrome);
+    // Chromium reads commands from fd 3 and writes replies to fd 4.
+    let (child_in, parent_out) = std::io::pipe().map_err(RenderError::Io)?;
+    let (parent_in, child_out) = std::io::pipe().map_err(RenderError::Io)?;
+    let r = child_in.as_raw_fd();
+    let w = child_out.as_raw_fd();
+
+    let mut cmd = Command::new(chrome);
     cmd.arg("--headless=new")
+        .arg("--remote-debugging-pipe")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
         .arg("--disable-gpu")
-        .arg(format!("--print-to-pdf={}", pdf_path.display()))
-        .arg("--no-pdf-header-footer")
-        .arg(format!(
-            "--virtual-time-budget={}",
-            opts.js_delay
-        ))
-        .arg("--hide-scrollbars");
-
-    if opts.print_background {
-        cmd.arg("--print-to-pdf-no-header");
-    }
-
-    if opts.landscape {
-        // Chrome doesn't have a direct --landscape flag; we swap w/h.
-    }
-
+        .arg("--hide-scrollbars")
+        .arg(format!("--user-data-dir={}", profile.path().display()));
     if opts.no_sandbox {
         cmd.arg("--no-sandbox");
     }
+    cmd.arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log_file);
 
-    if opts.generate_tagged_pdf {
-        cmd.arg("--generate-tagged-pdf");
+    // SAFETY: the closure runs in the child between fork and exec. It calls
+    // only async-signal-safe functions (fcntl, dup2, close, setpgid).
+    unsafe {
+        cmd.pre_exec(move || {
+            // Move both ends above fd 10 first, so that dup2 to 3 cannot
+            // overwrite the other end.
+            let r2 = libc::fcntl(r, libc::F_DUPFD, 10);
+            let w2 = libc::fcntl(w, libc::F_DUPFD, 10);
+            if r2 < 0 || w2 < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(r2);
+            libc::close(w2);
+            // Own process group: one kill() stops all Chromium processes.
+            if libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
-    cmd.arg(&url);
-
-    let output = cmd.output().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         RenderError::BackendUnavailable(format!(
             "failed to run Chrome at '{}': {e}",
             chrome.display()
         ))
     })?;
+    drop(child_in);
+    drop(child_out);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RenderError::RenderFailed(format!(
-            "Chrome --print-to-pdf exited with {}: {stderr}",
-            output.status
-        )));
+    let browser = Browser {
+        child,
+        log,
+        _profile: profile,
+        _work: work,
+    };
+    Ok((browser, CdpClient::new(parent_out, parent_in, deadline)))
+}
+
+#[cfg(not(unix))]
+fn launch(
+    _chrome: &Path,
+    _opts: &ChromePdfOptions,
+    _deadline: Instant,
+) -> Result<(Browser, CdpClient<std::io::PipeWriter>), RenderError> {
+    Err(RenderError::BackendUnavailable(
+        "the chrome PDF backend needs a Unix system (DevTools pipe)".into(),
+    ))
+}
+
+/// Run the CDP commands for one page and return the PDF bytes.
+fn print_with_cdp<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    url: &str,
+    opts: &ChromePdfOptions,
+    deadline: Instant,
+) -> Result<Vec<u8>, CdpError> {
+    let targets = cdp.call("Target.getTargets", json!({}), None)?;
+    let page = targets["targetInfos"]
+        .as_array()
+        .and_then(|t| t.iter().find(|i| i["type"] == "page"))
+        .and_then(|i| i["targetId"].as_str())
+        .map(str::to_string);
+    let target_id = match page {
+        Some(id) => id,
+        None => cdp.call("Target.createTarget", json!({ "url": "about:blank" }), None)?["targetId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let attached = cdp.call(
+        "Target.attachToTarget",
+        json!({ "targetId": target_id, "flatten": true }),
+        None,
+    )?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("no sessionId from Chromium".into()))?
+        .to_string();
+    let s = Some(session.as_str());
+
+    cdp.call("Page.enable", json!({}), s)?;
+
+    let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
+    if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
+        return Err(CdpError::Command {
+            method: "Page.navigate".into(),
+            message: format!("failed to load {url}: {err}"),
+        });
     }
+    cdp.wait_event("Page.loadEventFired", s)?;
 
-    // Read the generated PDF.
-    let mut pdf_bytes = Vec::new();
-    std::fs::File::open(&pdf_path)
-        .and_then(|mut f| f.read_to_end(&mut pdf_bytes))
-        .map_err(RenderError::Io)?;
+    let delay = Duration::from_millis(opts.js_delay as u64);
+    let left = deadline.saturating_duration_since(Instant::now());
+    std::thread::sleep(delay.min(left));
 
-    if pdf_bytes.len() < 4 || &pdf_bytes[..4] != b"%PDF" {
-        return Err(RenderError::RenderFailed(
+    let pdf = cdp.call("Page.printToPDF", print_to_pdf_params(opts), s)?;
+    let data = pdf["data"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("Page.printToPDF returned no data".into()))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| CdpError::Protocol(format!("invalid base64 PDF: {e}")))?;
+    if bytes.len() < 4 || &bytes[..4] != b"%PDF" {
+        return Err(CdpError::Protocol(
             "Chrome produced an invalid PDF (missing %PDF header)".into(),
         ));
     }
+    Ok(bytes)
+}
 
-    Ok(pdf_bytes)
+/// Render an HTML page to PDF with Chromium through the DevTools protocol.
+///
+/// The function starts one Chromium, sends `Page.printToPDF` and stops the
+/// browser. On a timeout or an error, the Chromium process group is killed.
+pub fn chrome_print_to_pdf(
+    input: &HtmlInput,
+    opts: &ChromePdfOptions,
+) -> Result<Vec<u8>, RenderError> {
+    let chrome = find_chrome()?;
+    let deadline = Instant::now() + opts.timeout;
+    let (mut browser, mut cdp) = launch(&chrome, opts, deadline)?;
+
+    let result = print_with_cdp(&mut cdp, &input.to_url_string(), opts, deadline);
+    match result {
+        Ok(bytes) => {
+            // Ask for a clean exit. Chromium can close the pipe before it
+            // replies, so the result of this call is not important.
+            let _ = cdp.call("Browser.close", json!({}), None);
+            browser.wait_exit(Duration::from_secs(5));
+            Ok(bytes)
+        }
+        // The Chromium log helps only when the browser stopped or hung.
+        Err(e @ (CdpError::Closed(_) | CdpError::Timeout(_))) => Err(RenderError::RenderFailed(
+            format!("{e}{}", browser.log_tail()),
+        )),
+        Err(e) => Err(RenderError::RenderFailed(e.to_string())),
+    }
 }
 
 // ---------------------------------------------------------------------------

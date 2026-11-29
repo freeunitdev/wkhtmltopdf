@@ -1,0 +1,39 @@
+# Test image for the chrome backend: Chromium, the fonts of the PHP image
+# and poppler-utils. The source is mounted at run time.
+#
+#   docker build -f crates/tests/Dockerfile.test -t wkhtmltopdf-test crates/tests
+#   docker run --rm -v "$PWD":/src wkhtmltopdf-test
+#
+# WKHTMLTOPDF_REQUIRE_CHROME=1 makes the browser tests fail when Chromium
+# is missing, instead of skipping them.
+FROM rust:1.100-slim-trixie
+
+# Optional apt proxy for local builds. The file is removed in the same layer.
+ARG APT_PROXY=
+RUN set -eux; \
+    if [ -n "$APT_PROXY" ]; then \
+      echo "Acquire::http::Proxy \"$APT_PROXY\";" > /etc/apt/apt.conf.d/01proxy; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      chromium fontconfig fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 \
+      poppler-utils procps; \
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/01proxy
+
+RUN rustup component add clippy rustfmt
+
+COPY docker/29-custom-fonts.conf /etc/fonts/conf.d/29-custom-fonts.conf
+RUN fc-cache -f
+
+# The container runs as root, so the Chromium sandbox cannot start. The
+# PHP image uses the same wrapper.
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox "$@"\n' \
+      > /usr/local/lib/chromium-headless.sh \
+    && chmod 755 /usr/local/lib/chromium-headless.sh
+
+ENV CHROME_PATH=/usr/local/lib/chromium-headless.sh \
+    WKHTMLTOPDF_REQUIRE_CHROME=1 \
+    CARGO_TARGET_DIR=/target
+
+WORKDIR /src
+CMD ["cargo", "test", "--workspace", "--", "--test-threads=1"]

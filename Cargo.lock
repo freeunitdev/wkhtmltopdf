@@ -2376,6 +2376,8 @@ name = "wkhtmltopdf-cli"
 version = "0.14.0"
 dependencies = [
  "clap",
+ "lopdf 0.42.0",
+ "tempfile",
  "wkhtmltopdf-core",
  "wkhtmltopdf-image",
  "wkhtmltopdf-pdf",
@@ -2386,11 +2388,14 @@ dependencies = [
 name = "wkhtmltopdf-core"
 version = "0.14.0"
 dependencies = [
+ "base64 0.22.1",
  "cc",
  "cxx",
  "cxx-qt",
  "cxx-qt-build",
+ "libc",
  "pkg-config",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
