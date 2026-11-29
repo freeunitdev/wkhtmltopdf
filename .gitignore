@@ -1,32 +1,17 @@
-# ignore mac build files
-build/
-*.plist
+# Editor and backup files
 *~
 \#*\#
-bin
-!crates/**/src/bin/
-wkhtmltopdf.app/
-wkhtmltopdf.xcodeproj/
-release*/
-test/
-static-build/
-.obj/
-doc/
-docs/_site/
-docs/Gemfile.lock
-libdoc/
-man1/
-Makefile
-qrc_wkhtmltopdf.cpp
-Makefile.*
-*_resource.rc
-*.o
-moc_*.*
-.qmake*
-
+/.idea/
 
 # Rust build artifacts
 target/
+
+# Jekyll site (docs/)
+docs/_site/
+docs/Gemfile.lock
+
+# Local legacy package builds
+/trixie-build/
 
 # Nix
 .direnv/
