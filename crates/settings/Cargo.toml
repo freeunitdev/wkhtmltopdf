@@ -1,8 +1,8 @@
 [package]
 name = "wkhtmltopdf-settings"
-version = "0.13.0"
+version.workspace = true
 edition = "2021"
-rust-version = "1.80"
+rust-version.workspace = true
 description = "Configuration and settings structs for wkhtmltopdf"
 license = "LGPL-3.0"
 

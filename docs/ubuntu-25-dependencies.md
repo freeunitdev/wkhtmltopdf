@@ -41,12 +41,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 ```
 
-The minimum supported Rust version (MSRV) is **1.80**.
+The minimum supported Rust version (MSRV) is **1.100**.
 
 ## Building from Source
 
 ```bash
-git clone https://github.com/wkhtmltopdf/wkhtmltopdf.git
+git clone https://github.com/freeunitdev/wkhtmltopdf.git
 cd wkhtmltopdf
 cargo build --release
 ```
@@ -75,7 +75,12 @@ export CHROME_PATH=$(which chromium)
 ## Notes on Qt/WebKit Availability
 
 Ubuntu 25.04 does **not** provide `libqt5webkit5-dev` or any equivalent
-Qt WebKit package.  The legacy C++/Qt build path (`wkhtmltopdf.pro`,
-`common.pri`) is therefore **not** supported on this release.  All Ubuntu 25.04
-users should use the Rust implementation which ships pre-built binaries and
-supports headless Chromium as the rendering engine.
+Qt WebKit package.  This repository does not contain the legacy C++/Qt code.
+Use the Rust implementation with headless Chromium on Ubuntu 25.04.
+
+The legacy C++ version 0.12 is in
+[freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy).
+It builds its own patched Qt WebKit from
+[freeunitdev/qt](https://github.com/freeunitdev/qt), so it does not need the
+system Qt packages.  Packages are built with
+[freeunitdev/wkhtmltopdf-packaging](https://github.com/freeunitdev/wkhtmltopdf-packaging).

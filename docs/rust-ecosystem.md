@@ -121,7 +121,7 @@ The existing codebase relies on QtWebKit's embedded JavaScriptCore engine (via `
 
 ## 8. Subsystem Mapping Summary
 
-The table below maps each wkhtmltopdf subsystem (from `docs/architecture.md`) to the recommended Rust crate(s):
+The table below maps each subsystem of the legacy C++ wkhtmltopdf ([freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy)) to the recommended Rust crate(s):
 
 | wkhtmltopdf Subsystem | C++/Qt Component | Recommended Rust Crate(s) |
 |----------------------|-----------------|--------------------------|

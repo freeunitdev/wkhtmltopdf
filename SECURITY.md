@@ -7,7 +7,8 @@ with security updates:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| main    | :white_check_mark: |
+| 0.14    | :white_check_mark: |
+| master  | :white_check_mark: |
 
 ## Reporting a Vulnerability
 
@@ -18,7 +19,7 @@ disclosure.
 **To report a vulnerability:**
 
 1. Navigate to the repository's
-   [Security Advisories](https://github.com/randymarsh77/wkhtmltopdf/security/advisories)
+   [Security Advisories](https://github.com/freeunitdev/wkhtmltopdf/security/advisories)
    page and select **"Report a vulnerability"**, **or**
 2. Email the maintainer directly (see `AUTHORS` for contact information).
 
@@ -86,5 +87,29 @@ request data.
 
 ### Dependency supply chain
 
-This project uses `cargo audit` (via CI) to detect known vulnerabilities in
-Rust dependencies.  Run `cargo audit` locally before publishing releases.
+The CI runs `cargo audit` on pushes and pull requests to `master`. This tool finds
+Rust dependencies with known vulnerabilities in the RustSec database. A
+vulnerability fails the job. Warnings for unmaintained or unsound crates do
+not fail it.
+
+The `.githooks/pre-push` hook runs the same check before each `git push`.
+If `cargo-audit` is not installed, the hook runs it in docker
+(`rust:1-slim-trixie`).
+
+Enable the hook once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Run the check by hand:
+
+```sh
+.githooks/pre-push
+```
+
+To skip the check for one push, use `git push --no-verify`.
+
+When `cargo audit` finds a vulnerability, update the crate in `Cargo.lock`
+(`cargo update -p <crate>`). If a direct dependency pins the old version,
+upgrade that dependency in its `Cargo.toml`.

@@ -11,17 +11,17 @@
 #   WebKit *runtime* shared libraries they depend on.  This keeps the final
 #   image small and free of unnecessary build tooling.
 #
-# Qt6 WebEngine package names (Ubuntu 22.04 "jammy"):
+# Qt6 WebEngine package names (Debian 13 "trixie"):
 #   Build:   qt6-webengine-dev  (pulls in WebEngineWidgets + WebEngineCore
 #             dev headers and static/dynamic libs)
 #   Runtime: libqt6webenginewidgets6, libqt6webenginecore6,
-#             qt6-webengine-data  (Chromium resources & pak files)
+#             libqt6webengine6-data  (Chromium resources & pak files)
 #
 # Additional runtime libraries required by Qt6 WebEngine on Linux:
 #   libqt6widgets6, libqt6gui6, libqt6network6, libqt6core6,
 #   libqt6opengl6, libqt6dbus6 – standard Qt6 modules
 #   libnss3, libnspr4 – Chromium NSS crypto (needed by QtWebEngine)
-#   libglib2.0-0 – GLib (required by many Chromium components)
+#   libglib2.0-0t64 – GLib (required by many Chromium components)
 #   libxcomposite1, libxdamage1, libxfixes3, libxrandr2 – X11 extensions
 #   libfontconfig1, libfreetype6 – font rendering
 #   libxshmfence1 – MIT shared memory fence (GPU process)
@@ -31,20 +31,10 @@
 # ---------------------------------------------------------------------------
 # Stage 1: builder
 # ---------------------------------------------------------------------------
-FROM ubuntu:22.04 AS builder
+# rust:1-slim-trixie is Debian 13 with the current stable Rust toolchain.
+FROM rust:1-slim-trixie AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
-
-# Install Rust via rustup so we pin to the stable channel.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl \
-        ca-certificates \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --default-toolchain stable \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Install Qt6 WebEngine *build* dependencies plus generic build tooling.
 # qt6-webengine-dev transitively pulls in:
@@ -69,7 +59,7 @@ RUN cargo build --release -p wkhtmltopdf-cli --features wkhtmltopdf-core/qt-webk
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
 # ---------------------------------------------------------------------------
-FROM ubuntu:22.04 AS runtime
+FROM debian:trixie-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -86,11 +76,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Qt6 WebEngine modules:
 #   libqt6webenginecore6      Qt WebEngine Core (Chromium embedding layer)
 #   libqt6webenginewidgets6   Qt WebEngine Widgets (QWebEngineView)
-#   qt6-webengine-data        Chromium pak/resource files (icudtl.dat, etc.)
+#   libqt6webengine6-data     Chromium pak/resource files (icudtl.dat, etc.)
 #
 # System libraries required by Qt6 WebEngine at runtime:
 #   libnss3, libnspr4         Chromium NSS TLS/crypto
-#   libglib2.0-0              GLib (used throughout Chromium)
+#   libglib2.0-0t64           GLib (used throughout Chromium)
 #   libxcomposite1            X11 Composite extension
 #   libxdamage1               X11 Damage extension
 #   libxfixes3                X11 Fixes extension
@@ -110,10 +100,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libqt6dbus6 \
         libqt6webenginecore6 \
         libqt6webenginewidgets6 \
-        qt6-webengine-data \
+        libqt6webengine6-data \
         libnss3 \
         libnspr4 \
-        libglib2.0-0 \
+        libglib2.0-0t64 \
         libxcomposite1 \
         libxdamage1 \
         libxfixes3 \

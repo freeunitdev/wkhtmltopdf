@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: |
@@ -76,7 +76,7 @@ jobs:
       # developers can always inspect which pixels changed.
       - name: Upload diff images
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: visual-regression-diffs
           path: ${{ github.workspace }}/visual-diffs/
@@ -88,7 +88,7 @@ jobs:
       # committed back to the repository.
       - name: Upload updated reference images
         if: ${{ github.event.inputs.update_refs == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: visual-regression-references
           path: crates/tests/fixtures/references/

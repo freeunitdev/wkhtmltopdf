@@ -2,7 +2,8 @@
 //!
 //! This crate implements the `Converter` trait from `wkhtmltopdf-core` to
 //! produce raster images from HTML sources, mirroring the role of
-//! `ImageConverter` in the C++ codebase.
+//! `ImageConverter` in the legacy C++ version
+//! ([freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy)).
 //!
 //! HTML content is fetched from the [`ImageGlobal`]'s `page` field and
 //! rendered to an image via the headless browser backend.  The raw PNG output

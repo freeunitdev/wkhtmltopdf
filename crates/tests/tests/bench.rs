@@ -23,6 +23,7 @@
 //! |-----------------------|------------------------------------------------|
 //! | `BENCH_ITERATIONS`    | Number of renders per fixture (default: 5)     |
 //! | `WKHTMLTOPDF_BINARY`  | Override path to the legacy `wkhtmltopdf` binary |
+//! | `BENCH_BACKEND`       | Rust engine: `printpdf` (default), `webkit`, or `chrome` |
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,6 +43,21 @@ fn bench_iterations() -> u32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5)
+}
+
+/// Rendering engine for the Rust benchmark, from `BENCH_BACKEND`.
+///
+/// The default is `printpdf`.  The `webkit` engine needs the main thread on
+/// macOS, so on macOS use `printpdf` or `chrome`.  On Linux, run `webkit`
+/// with `--test-threads=1` and a display (for example `xvfb-run`).
+fn bench_backend() -> wkhtmltopdf_settings::RenderBackend {
+    use wkhtmltopdf_settings::RenderBackend;
+    match std::env::var("BENCH_BACKEND").as_deref() {
+        Ok("webkit") => RenderBackend::Webkit,
+        Ok("chrome") => RenderBackend::Chrome,
+        Ok("printpdf") | Err(_) => RenderBackend::Printpdf,
+        Ok(other) => panic!("BENCH_BACKEND must be printpdf, webkit, or chrome, not {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,13 +168,7 @@ fn benchmark_rust(fixture_name: &str, iterations: u32) -> BenchResult {
     for _ in 0..iterations {
         let mut global = PdfGlobal::default();
         global.document_title = Some(fixture_name.to_string());
-        // Use printpdf backend for benchmarks – WebKit requires the main
-        // thread (NSApplication on macOS) which isn't available in test
-        // worker threads.
-        let mut converter = PdfConverter::with_backend(
-            global,
-            wkhtmltopdf_settings::RenderBackend::Printpdf,
-        );
+        let mut converter = PdfConverter::with_backend(global, bench_backend());
         let mut obj = PdfObject::default();
         obj.page = Some(html_path.to_string_lossy().to_string());
         converter.add_object(obj);
@@ -328,6 +338,7 @@ fn run_all_fixtures_benchmark() {
     println!("\n=== wkhtmltopdf Performance Benchmark ===");
     println!("Rust implementation vs C++ baseline");
     println!("Iterations per fixture: {}", iters);
+    println!("Rust backend: {:?}", bench_backend());
     if let Some(ref b) = legacy_bin {
         println!("Legacy binary: {}", b.display());
     } else {

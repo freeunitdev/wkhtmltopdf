@@ -6,15 +6,26 @@ fn main() {
     // (plus cmake) must be installed on the build host for this to succeed.
     #[cfg(feature = "qt-webkit")]
     {
-        cxx_qt_build::CxxQtBuilder::new()
-            // C++ source file that implements render_url() via QWebEngineView.
-            .file("src/webkit_renderer.cpp")
-            // Add the crate-local include directory so that the C++ compiler
-            // can find "wkhtmltopdf/webkit_renderer.h".
-            .cc_builder(|cc| {
+        let builder = cxx_qt_build::CxxQtBuilder::new()
+            // Rust bridge module (#[cxx_qt::bridge]) that declares render_url().
+            .file("src/qt_webkit.rs")
+            // C++ source that implements render_url() via QWebEngineView;
+            // cpp_file() compiles it with the Qt include paths.
+            .cpp_file("src/webkit_renderer.cpp");
+        // SAFETY: only an include path is added; cxx-qt's own compiler
+        // settings are left untouched (cxx-qt-build 0.8 marks this unsafe).
+        let builder = unsafe {
+            builder.cc_builder(|cc| {
+                // Lets the compiler find "wkhtmltopdf/webkit_renderer.h".
                 cc.include("include");
             })
-            // Link against the Qt WebEngineWidgets module.
+        };
+        builder
+            // Qt modules used by webkit_renderer.cpp; each one adds its
+            // include path and link flags (Core is always added).
+            .qt_module("Gui")
+            .qt_module("Widgets")
+            .qt_module("WebEngineCore")
             .qt_module("WebEngineWidgets")
             .build();
     }

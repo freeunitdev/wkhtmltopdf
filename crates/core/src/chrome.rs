@@ -3,7 +3,7 @@
 //! This module provides [`ChromeRenderer`], a [`Renderer`] implementation that
 //! uses a locally installed Chrome or Chromium binary in headless mode.
 //!
-//! It also provides [`ChromePdfRenderer`] which uses Chrome's built-in
+//! It also provides [`chrome_print_to_pdf`] which uses Chrome's built-in
 //! `--print-to-pdf` flag to produce high-fidelity PDF output directly.
 
 use std::io::Read;

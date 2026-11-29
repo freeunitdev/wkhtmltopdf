@@ -1,0 +1,30 @@
+#!/bin/sh
+# Check Rust dependencies for known vulnerabilities (RustSec) before a push.
+# The CI job runs the same `cargo audit`.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# Run by hand:            .githooks/pre-push
+# Skip one push:          git push --no-verify
+#
+# If `cargo audit` is not installed, the check runs in docker.  The named
+# volume keeps the toolchain, cargo-audit and the advisory database.
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+if cargo audit --version >/dev/null 2>&1; then
+    exec cargo audit
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "pre-push: install cargo-audit (cargo install --locked cargo-audit) or docker" >&2
+    exit 1
+fi
+
+exec docker run --rm \
+    -v "$root/Cargo.lock:/src/Cargo.lock:ro" \
+    -v wkhtmltopdf-cargo-audit:/usr/local/cargo \
+    -w /src \
+    rust:1-slim-trixie \
+    sh -c 'cargo audit --version >/dev/null 2>&1 || cargo install --locked --quiet cargo-audit; exec cargo audit'

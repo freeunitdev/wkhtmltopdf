@@ -1,7 +1,8 @@
 //! Configuration and settings structs for wkhtmltopdf.
 //!
-//! This crate mirrors the settings subsystem from the C++ codebase
-//! (`src/lib/*settings.*`). Settings are plain structs that are populated
+//! This crate mirrors the settings subsystem of the legacy C++ version
+//! (`src/lib/*settings.*` in
+//! [freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy)). Settings are plain structs that are populated
 //! by the CLI parser or the public API and then passed into the converters.
 
 use serde::{Deserialize, Serialize};
