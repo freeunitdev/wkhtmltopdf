@@ -1,3 +1,35 @@
+v0.14.0 (unreleased)
+--------------------
+**freeunitdev fork: Debian 13 build, legacy code split**
+
+### Breaking changes
+* The minimum supported Rust version (MSRV) is 1.100.
+* The legacy C++ sources (`src/`, `wkhtmltopdf.pro`, `common.pri`) and the
+  `qt` submodule are removed.  They are in
+  [freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy).
+* `wkhtmltopdf_version()` and `wkhtmltoimage_version()` return the crate
+  version (`"0.14.0"`).  In 0.13.0 they returned `"0.12.6"`.
+* The release has `.deb` packages only for the two latest Ubuntu LTS
+  releases (24.04 and 26.04).  The Ubuntu 22.04 and 25.04 packages are
+  removed.  The Linux binaries are built on Ubuntu 24.04.
+
+### Changes
+* Crates updated for RustSec advisories (`lopdf` 0.42).
+* The `qt-webkit` feature builds on Debian 13 (Qt 6 WebEngine).
+* `cargo audit` runs in CI and in the `.githooks/pre-push` hook.
+* Page-break tests for tables with a repeated `<thead>`.
+* The `wreck-it` automation is removed.
+* `docs/migration.md` shows which CLI options the `webkit` and `chrome`
+  engines apply, and which engine is the default.
+* `docs/architecture.md` describes the Rust crates and engines.  The old
+  C++ architecture page and the `libwkhtmltox` Doxygen pages are removed.
+* The benchmark harness has the `BENCH_BACKEND` variable (`printpdf`,
+  `webkit`, `chrome`).  `docs/BENCHMARK_RESULTS.md` has measured results for
+  all engines and for `--disable-pdf-tagging`.
+* The `docs/CNAME` file and the old project status page are removed.
+* The release workflow reads the version from the `VERSION` file and stops
+  if the tag is not `v<VERSION>`.
+
 v0.13.0 (2026-03-04)
 --------------------
 **First Rust-based release — complete reimplementation**

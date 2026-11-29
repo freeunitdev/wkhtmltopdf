@@ -1,37 +1,110 @@
-# Migration Guide — v0.12.x (C++) → v0.13.0 (Rust)
+# Migration Guide — v0.12.x (C++) → v0.14.0 (Rust)
 
-This document describes everything you need to know when upgrading from the
-original C++/Qt-based wkhtmltopdf (≤ 0.12.6) to the new Rust-based release
-(0.13.0).
+This document describes the upgrade from the original C++/Qt-based
+wkhtmltopdf (≤ 0.12.6) to the Rust-based release 0.14.0.
+
+The legacy C++ version is in a separate repository:
+[freeunitdev/wkhtmltopdf-legacy](https://github.com/freeunitdev/wkhtmltopdf-legacy).
 
 ---
 
 ## Table of Contents
 
-1. [System requirements](#system-requirements)
-2. [CLI users](#cli-users)
-3. [libwkhtmltox C API users](#libwkhtmltox-c-api-users)
-4. [Changed and removed features](#changed-and-removed-features)
-5. [Rendering differences](#rendering-differences)
-6. [Rust library users (new)](#rust-library-users-new)
+1. [Current status](#current-status)
+2. [System requirements](#system-requirements)
+3. [CLI users](#cli-users)
+4. [libwkhtmltox C API users](#libwkhtmltox-c-api-users)
+5. [Changed and removed features](#changed-and-removed-features)
+6. [Rendering differences](#rendering-differences)
+7. [Rust library users](#rust-library-users)
+
+---
+
+## Current status
+
+> **WARNING:** Do not replace 0.12.x in production yet. All engines accept
+> all 0.12 options, but each engine applies only a part of them.
+> An engine ignores the other options and does not show a warning.
+
+### Engines
+
+The `--backend` option selects the rendering engine.
+
+| Engine | What it uses | Default for |
+|---|---|---|
+| `webkit` | WebKitGTK (`webkit2gtk-4.1` or `4.0`) on Linux, `WKWebView` on macOS | The `wkhtmltopdf` and `wkhtmltoimage` binaries |
+| `chrome` | An external Chromium or Google Chrome process | Nothing. Use `--backend chrome`. |
+| `printpdf` | Pure Rust layout, without a browser. The CSS support is limited. | The Rust library and `libwkhtmltox` |
+
+The build script enables the `webkit` engine only when `pkg-config` finds
+WebKitGTK on the build host. If the binary was built without WebKitGTK, the
+default engine stops with the error "WebKit backend is not available". In this case,
+use `--backend chrome` or `--backend printpdf`.
+
+The release workflow (`.github/workflows/release.yml`) does not install
+WebKitGTK. Thus the Linux release binaries can be without the `webkit` engine.
+
+### Options
+
+The `chrome` engine runs `chromium --print-to-pdf`. This command has no
+parameters for the paper, the margins, the scale, or the headers and footers.
+The work to send these options through the Chrome DevTools Protocol
+(`Page.printToPDF`) is in progress.
+
+The `webkit` engine sends the paper size, the margins, and the JavaScript
+delay to WebKitGTK. No automatic test covers these options yet.
+
+| Option | `webkit` engine in 0.14.0 | `chrome` engine in 0.14.0 |
+|---|---|---|
+| URL and local file input | ✅ applied | ✅ applied |
+| `--javascript-delay` | ⚠️ applied, no test | ⚠️ applied as `--virtual-time-budget` (virtual time, not a wall-clock delay) |
+| `-s`, `--page-size`, `--page-width`, `--page-height` | ⚠️ applied, no test | ❌ ignored, the PDF is always Letter |
+| `-O`, `--orientation` | ⚠️ applied, no test | ❌ ignored, the PDF is always portrait |
+| `-T`, `-B`, `-L`, `-R` (margins) | ⚠️ applied, no test | ❌ ignored, the margins are approximately 10 mm |
+| `--zoom` | ❌ ignored | ❌ ignored |
+| `--header-*`, `--footer-*`, `--header-html`, `--footer-html` | ❌ ignored | ❌ ignored, no headers and footers |
+| `--encoding` | ❌ ignored | ❌ ignored. A file without `<meta charset>` is read as `windows-1252` |
+| `--no-background` | ❌ ignored, backgrounds are always printed | ❌ ignored |
+| `--print-media-type`, `--grayscale` | ❌ ignored | ❌ ignored |
+| `toc`, `--outline` | ❌ ignored | ❌ ignored |
+| `--cookie`, `--custom-header`, `--username`, `--password`, `--post` | ❌ ignored | ❌ ignored |
+| `--disable-javascript` | ❌ ignored | ❌ ignored, JavaScript always runs |
+| `--copies`, `--page-offset`, `--title` | ❌ ignored | ❌ ignored |
+
+Rows change to ✅ when the option works and has a test.
+
+Only the `printpdf` engine makes the table of contents, the PDF outline,
+and PDF/A. Its HTML and CSS support is much smaller than in a browser.
 
 ---
 
 ## System requirements
 
-| | v0.12.x (C++) | v0.13.0 (Rust) |
+| | v0.12.x (C++) | v0.14.0 (Rust) |
 |---|---|---|
-| **Runtime deps** | Qt 4.8 / bundled QtWebKit, OpenSSL | Chromium or Google Chrome, OpenSSL |
-| **Display server** | Required (X11) on Linux | **Not required** — headless Chromium |
-| **Build deps** | Qt 4.8 source tree, C++ toolchain | Rust ≥ 1.80, Cargo |
+| **Runtime deps** | Qt 4.8 / bundled QtWebKit, OpenSSL | `webkit`: WebKitGTK. `chrome`: Chromium or Google Chrome. `printpdf`: none. |
+| **Display server** | Required (X11) on Linux, unless built with patched Qt | `webkit`: required on Linux (GTK). Use `xvfb-run` on a server. `chrome` and `printpdf`: not required. |
+| **Build deps** | Qt 4.8 source tree, C++ toolchain | Rust ≥ 1.100, Cargo. `webkit`: `pkg-config` and `libwebkit2gtk-4.1-dev` |
 
-### Installing Chromium
+### Installing WebKitGTK (`webkit` engine)
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt-get install -y chromium-browser
-# or
+# Build host
+sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev
+# Runtime host
+sudo apt-get install -y libwebkit2gtk-4.1-0
+```
+
+On macOS, `WebKit.framework` is part of the system.
+
+### Installing Chromium (`chrome` engine)
+
+**Debian / Ubuntu:**
+```bash
 sudo apt-get install -y chromium
+# or, on Ubuntu
+sudo apt-get install -y chromium-browser
 ```
 
 **macOS (Homebrew):**
@@ -41,43 +114,41 @@ brew install --cask chromium
 ```
 
 **Windows:** Install [Google Chrome](https://www.google.com/chrome/) or
-[Chromium](https://www.chromium.org/getting-involved/download-chromium/) and
-ensure the executable is on your `PATH`.
+[Chromium](https://www.chromium.org/getting-involved/download-chromium/).
+Put the executable on your `PATH`.
+
+If the browser is not on `PATH`, set `CHROME_PATH` to the executable.
 
 ---
 
 ## CLI users
 
-The command-line interface is **fully compatible** with v0.12.x.  All flags
-accepted by the original `wkhtmltopdf` and `wkhtmltoimage` binaries are
-supported with identical names and semantics unless noted in
-[Changed and removed features](#changed-and-removed-features).
-
-### Drop-in replacement
+The command line parser accepts all options of the original `wkhtmltopdf` and
+`wkhtmltoimage` binaries with the same names.  The engines do not apply all
+of them yet.  See [Current status](#current-status).
 
 ```bash
-# No changes required — existing invocations continue to work:
-wkhtmltopdf https://example.com output.pdf
+# Default engine (webkit). It ignores the header:
 wkhtmltopdf --margin-top 20mm --header-left "[title]" page.html output.pdf
-wkhtmltoimage https://example.com screenshot.png
+# chrome engine. It ignores the margin and the header:
+wkhtmltopdf --backend chrome --margin-top 20mm --header-left "[title]" page.html output.pdf
+wkhtmltoimage --backend chrome https://example.com screenshot.png
 ```
 
-### New flags available in v0.13.0
+### New options
 
-| Flag | Description |
+| Option | Description |
 |---|---|
-| `--toc-depth N` | Maximum heading depth included in the table of contents (default: 3) |
-| `--pdf-a` | Produce a PDF/A-1b conformant file |
-| `--author TEXT` | Set the PDF Author metadata field |
-| `--subject TEXT` | Set the PDF Subject metadata field |
-| `--dpi N` | Rendering DPI for image capture (wkhtmltoimage) |
+| `--backend webkit\|chrome\|printpdf` | Rendering engine (default: `webkit`) |
+| `--toc-depth N` | Maximum heading depth in the table of contents (default: 3) |
+| `--dpi N` | Rendering DPI for image capture (`wkhtmltoimage`) |
 
 ---
 
 ## libwkhtmltox C API users
 
-The `libwkhtmltox` shared library produced by this release exports the **same
-C ABI** as v0.12.x.  All public symbols are preserved:
+The `libwkhtmltox` shared library from this release exports the **same
+C ABI** as v0.12.x.  All public symbols are kept:
 
 * `wkhtmltopdf_init` / `wkhtmltopdf_deinit`
 * `wkhtmltopdf_create_global_settings` / `wkhtmltopdf_destroy_global_settings`
@@ -97,109 +168,99 @@ C ABI** as v0.12.x.  All public symbols are preserved:
 
 ### What changed in the shared library
 
-* `wkhtmltopdf_version()` now returns `"0.13.0"` instead of `"0.12.6"`.
-* The library is built from pure Rust; it no longer depends on Qt or OpenSSL
-  at link time.  It does require Chromium to be available in `PATH` at
-  **runtime** (the same machine running the conversion).
-* The `use_graphics` parameter passed to `wkhtmltopdf_init` / `wkhtmltoimage_init`
-  is accepted but ignored — the Rust backend is always headless.
+* `wkhtmltopdf_version()` returns `"0.14.0"` instead of `"0.12.6"`.
+* The library is built from Rust and does not link Qt.  It always uses the
+  `printpdf` engine.  It does not need a browser at runtime.
+* The `use_graphics` parameter of `wkhtmltopdf_init` / `wkhtmltoimage_init`
+  is accepted but ignored.  The Rust backend is always headless.
+* The settings have the same limits as the CLI options.  See
+  [Current status](#current-status).
 
 ### Binary compatibility
 
-Applications that currently `dlopen` or dynamically link `libwkhtmltox.so`
+Applications that `dlopen` or dynamically link `libwkhtmltox.so`
 (Linux), `libwkhtmltox.dylib` (macOS), or `wkhtmltox.dll` (Windows) can
-**replace the library in-place** without recompiling.
+**replace the library in place** without a recompile.
 
 ---
 
 ## Changed and removed features
 
-### Supported (and working)
-
-| Feature | Notes |
-|---|---|
-| URL / local file input | Fully supported |
-| Page size and orientation | Fully supported |
-| Margins | Fully supported |
-| Headers and footers (text) | Fully supported; variables `[page]`, `[toPage]`, `[date]`, `[title]`, `[url]` |
-| Headers and footers (HTML) | Fully supported via `--header-html` / `--footer-html` |
-| Table of contents (`--toc`) | Fully supported; depth configurable via `--toc-depth` |
-| Cookies, custom HTTP headers | Fully supported |
-| Basic authentication | Fully supported |
-| `--grayscale` | Fully supported |
-| `--copies` | Fully supported |
-| `--page-offset` | Fully supported |
-| Image formats (PNG/JPEG/BMP) | Fully supported |
-| SVG output (`wkhtmltoimage`) | Fully supported |
-| Crop / resize (`wkhtmltoimage`) | Fully supported via `--crop-*` flags |
-
 ### Changed behaviour
 
 | Feature | Change |
 |---|---|
-| **Rendering engine** | Qt WebKit → headless Chromium.  Visual output may differ for some pages. |
-| **JavaScript** | Always executed (Chromium); `--disable-javascript` is accepted but has no effect. |
-| **`--window-status`** | Accepted for compatibility; Chromium uses `--javascript-delay` instead. |
-| **DPI** | Default DPI is inherited from Chromium (96); use `--dpi` to override for image capture. |
-| **Font rendering** | System fonts are used directly; Qt's bundled fonts are no longer included. |
+| **Rendering engine** | Qt WebKit → WebKitGTK (`webkit`), headless Chromium (`chrome`), or pure Rust (`printpdf`).  Visual output can differ for some pages. |
+| **Options** | All options are accepted, but most of them are not applied.  See [Current status](#current-status). |
+| **`--window-status`** | Accepted for compatibility, but ignored.  Use `--javascript-delay` instead. |
+| **DPI** | The default DPI is 96.  Use `--dpi` to change it for image capture. |
+| **Font rendering** | The system fonts are used.  Qt's bundled fonts are not included. |
+| **Smart shrinking** | The `webkit` and `chrome` engines do not shrink wide pages.  A document can have more pages than in 0.12. |
 
 ### Removed features
 
 | Feature | Status |
 |---|---|
 | PostScript output | Removed in v0.12.1; not supported. |
-| `--use-xserver` | No longer needed — rendering is always headless. |
+| `--use-xserver` | Not necessary — rendering is always headless. |
 | Qt-specific CSS extensions | Removed with the Qt rendering engine. |
 
 ---
 
 ## Rendering differences
 
-Because the rendering engine has changed from Qt WebKit to headless Chromium,
-some pages may render differently:
+The 0.12 engine was a patched Qt WebKit.  The notes below are about the
+`chrome` engine.  The `webkit` engine uses a modern WebKit, so most notes also
+apply to it.  The `printpdf` engine supports only simple HTML and CSS.
 
-* **Modern CSS**: Chromium has broader support for modern CSS features
-  (Grid, custom properties, `@container`, etc.) that were unsupported in Qt
-  WebKit.
-* **Font stack**: ensure the fonts your pages depend on are installed on the
-  host system.  The Qt build shipped bundled fonts which are no longer present.
-* **`print` media queries**: Chromium applies `@media print` rules; behaviour
-  should be the same or better than Qt WebKit.
-* **`page-break-inside: avoid`**: honoured by Chromium; the Qt WebKit
-  patch for this feature is no longer required.
+Some pages render differently:
 
-If you encounter rendering regressions, please open an issue with a minimal
-HTML reproducer.
+* **Modern CSS**: Chromium supports modern CSS features (Grid, custom
+  properties, `@container`) that Qt WebKit does not support.
+* **Font stack**: install the fonts that your pages use on the host system.
+  The Qt build had bundled fonts.
+* **`print` media queries**: Chromium applies `@media print` rules.
+  wkhtmltopdf 0.12 used the `screen` media type.
+* **`page-break-inside: avoid`**: Chromium applies it.  The Qt WebKit patch
+  for this feature is not necessary.
+* **Repeated `<thead>`**: Chromium repeats the table header on each page.
+
+If you find a rendering regression, open an issue with a minimal HTML
+reproducer.
 
 ---
 
-## Rust library users (new)
+## Rust library users
 
-v0.13.0 publishes the following crates that can be consumed directly from
-Rust applications:
+v0.14.0 has these crates for Rust applications:
 
 | Crate | Description |
 |---|---|
-| `wkhtmltopdf-settings` | Strongly-typed settings structs (`PdfGlobal`, `PdfObject`, `ImageGlobal`, …) |
-| `wkhtmltopdf-core` | `Renderer` trait, `HeadlessRenderer` backed by headless Chromium |
-| `wkhtmltopdf-pdf` | `PdfConverter` — full PDF pipeline |
-| `wkhtmltopdf-image` | `ImageConverter` — full image capture pipeline |
+| `wkhtmltopdf-settings` | Typed settings structs (`PdfGlobal`, `PdfObject`, `ImageGlobal`, …) |
+| `wkhtmltopdf-core` | `Renderer` trait, the `webkit`, `chrome`, and `printpdf` engines |
+| `wkhtmltopdf-pdf` | `PdfConverter` — PDF pipeline |
+| `wkhtmltopdf-image` | `ImageConverter` — image capture pipeline |
 
 Example:
 
 ```rust
-use wkhtmltopdf_settings::{PdfGlobal, PdfObject};
+use wkhtmltopdf_core::Converter;
 use wkhtmltopdf_pdf::PdfConverter;
+use wkhtmltopdf_settings::{PdfGlobal, PdfObject};
 
 let global = PdfGlobal {
     document_title: Some("My Document".into()),
     ..Default::default()
 };
-let object = PdfObject {
-    page: Some("https://example.com".into()),
-    ..Default::default()
-};
+let mut object = PdfObject::default();
+object.page = Some("https://example.com".into());
 
-let pdf_bytes = PdfConverter::convert(global, vec![object])?;
+let mut converter = PdfConverter::new(global);
+converter.add_object(object);
+let pdf_bytes = converter.convert()?;
 std::fs::write("output.pdf", pdf_bytes)?;
 ```
+
+`PdfConverter::new()` uses the `printpdf` engine.  To select a different engine,
+use `PdfConverter::with_backend(global, RenderBackend::Chrome)`.
+`ImageConverter` has the same two constructors.
