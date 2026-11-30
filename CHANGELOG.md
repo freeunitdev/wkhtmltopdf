@@ -46,7 +46,8 @@ v0.14.0 (unreleased)
 * `<thead>` and `<tfoot>` are repeated on each page, as in 0.12, also
   with the `screen` media type.  An author rule for `break-inside` wins.
 * `-n`, `--disable-javascript` turn off the scripts of the page.  The
-  short form `-n` is accepted again, also by `wkhtmltoimage`.
+  short form `-n` is accepted again, also by `wkhtmltoimage`.  The
+  `webkit` engine of `wkhtmltoimage` ignores `-n` with a warning.
 * `--run-script` runs after the load, before `--javascript-delay` and
   `--window-status`, in the order of the switches.  An error in a script
   is a warning.  With `-n`, the scripts do not run, as in 0.12.
@@ -55,6 +56,8 @@ v0.14.0 (unreleased)
   author rule wins, an `!important` rule of the style sheet wins over an
   `!important` author rule.  The style sheet is added after the load.  A
   style sheet that does not load is a warning, as in 0.12.
+* Each HTTP load (input page, `--user-style-sheet`, header and footer URL)
+  stops after `WKHTMLTOPDF_CHROME_TIMEOUT` seconds (60 by default).
 * `-g`, `--grayscale` makes each page gray for all engines.  Text stays
   text.  The PDF keeps the colors and covers each page with a gray layer
   in the `Color` blend mode.  The gray levels differ a little from 0.12.

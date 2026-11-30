@@ -878,7 +878,10 @@ fn build_http_agent(load: &LoadPage) -> Result<ureq::Agent, ConvertError> {
         .disable_verification(disable_tls_verify)
         .build();
 
-    let mut builder = ureq::Agent::config_builder().tls_config(tls_config);
+    // Without a limit, a server that does not answer blocks the conversion.
+    let mut builder = ureq::Agent::config_builder()
+        .tls_config(tls_config)
+        .timeout_global(Some(wkhtmltopdf_core::chrome::default_timeout()));
 
     if let Some(proxy_url) = proxy_to_url(&load.proxy) {
         let proxy = ureq::Proxy::new(&proxy_url)

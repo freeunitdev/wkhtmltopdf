@@ -50,7 +50,7 @@ const HEADER: &str = "<!DOCTYPE HTML><html lang='en-US'>
 /// CSS that keeps table rows, images and quotes on one page.
 const CSS_AVOID_BREAK: &str = "<style>
 	tr, td, th, tbody, thead, tfoot, img, blockquote {
-    	page-break-inside: avoid !important;
+		page-break-inside: avoid !important;
 	}
 </style>";
 

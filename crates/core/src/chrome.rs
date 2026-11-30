@@ -85,6 +85,8 @@ pub struct ChromeRenderer {
     pub js_delay: u32,
     /// Whether to disable the GPU sandbox (needed in some container envs).
     pub no_sandbox: bool,
+    /// Whether the scripts of the page run. `false` for `-n`.
+    pub enable_javascript: bool,
 }
 
 impl ChromeRenderer {
@@ -92,8 +94,72 @@ impl ChromeRenderer {
         Self {
             js_delay: 200,
             no_sandbox: false,
+            enable_javascript: true,
         }
     }
+}
+
+impl ChromeRenderer {
+    /// PNG of the page with the scripts of the page turned off. With
+    /// `--blink-settings=scriptEnabled=false`, `--screenshot` of Chromium
+    /// writes no file. So this path uses the DevTools protocol, as the PDF
+    /// output does.
+    fn screenshot_without_scripts(
+        &self,
+        chrome: &Path,
+        url: &str,
+    ) -> Result<RenderedPage, RenderError> {
+        let opts = ChromePdfOptions {
+            no_sandbox: self.no_sandbox,
+            ..ChromePdfOptions::default()
+        };
+        let deadline = Instant::now() + opts.timeout;
+        let (mut browser, mut cdp) = launch(chrome, &opts, deadline)?;
+        let result = screenshot_with_cdp(&mut cdp, url, self.js_delay, deadline);
+        let bytes = finish(&mut browser, &mut cdp, result)?;
+        Ok(RenderedPage {
+            bytes,
+            mime_type: "image/png".into(),
+        })
+    }
+}
+
+/// Run the CDP commands for a 1280×960 PNG of `url` without page scripts.
+fn screenshot_with_cdp<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    url: &str,
+    js_delay: u32,
+    deadline: Instant,
+) -> Result<Vec<u8>, CdpError> {
+    let session = attach_page(cdp)?;
+    let s = Some(session.as_str());
+    cdp.call("Page.enable", json!({}), s)?;
+    cdp.call(
+        "Page.setLifecycleEventsEnabled",
+        json!({ "enabled": true }),
+        s,
+    )?;
+    cdp.call(
+        "Emulation.setScriptExecutionDisabled",
+        json!({ "value": true }),
+        s,
+    )?;
+    // The window size of the `--screenshot` path.
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1280, "height": 960, "deviceScaleFactor": 1, "mobile": false }),
+        s,
+    )?;
+    navigate(cdp, url, s)?;
+    let delay = Duration::from_millis(js_delay as u64);
+    std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+    let shot = cdp.call("Page.captureScreenshot", json!({ "format": "png" }), s)?;
+    let data = shot["data"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("Page.captureScreenshot returned no data".into()))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| CdpError::Protocol(format!("invalid base64 PNG: {e}")))
 }
 
 impl Default for ChromeRenderer {
@@ -106,6 +172,9 @@ impl Renderer for ChromeRenderer {
     fn render(&self, input: &HtmlInput) -> Result<RenderedPage, RenderError> {
         let chrome = find_chrome()?;
         let url = input.to_url_string();
+        if !self.enable_javascript {
+            return self.screenshot_without_scripts(&chrome, &url);
+        }
 
         let tmp_dir = tempfile::tempdir()
             .map_err(|e| RenderError::Io(std::io::Error::other(format!("tmpdir: {e}"))))?;
@@ -218,7 +287,8 @@ pub struct PageNumbering {
 }
 
 /// Default time limit: `WKHTMLTOPDF_CHROME_TIMEOUT` seconds, or 60.
-fn default_timeout() -> Duration {
+/// The same limit applies to each HTTP load of the `pdf` crate.
+pub fn default_timeout() -> Duration {
     let secs = std::env::var("WKHTMLTOPDF_CHROME_TIMEOUT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -531,13 +601,8 @@ fn launch(
     ))
 }
 
-/// Run the CDP commands for one page and return the PDF bytes.
-fn print_with_cdp<W: std::io::Write>(
-    cdp: &mut CdpClient<W>,
-    url: &str,
-    opts: &ChromePdfOptions,
-    deadline: Instant,
-) -> Result<Vec<Vec<u8>>, CdpError> {
+/// Attach to the page target of the browser. Return the session id.
+fn attach_page<W: std::io::Write>(cdp: &mut CdpClient<W>) -> Result<String, CdpError> {
     let targets = cdp.call("Target.getTargets", json!({}), None)?;
     let page = targets["targetInfos"]
         .as_array()
@@ -556,10 +621,53 @@ fn print_with_cdp<W: std::io::Write>(
         json!({ "targetId": target_id, "flatten": true }),
         None,
     )?;
-    let session = attached["sessionId"]
+    attached["sessionId"]
         .as_str()
-        .ok_or_else(|| CdpError::Protocol("no sessionId from Chromium".into()))?
-        .to_string();
+        .map(str::to_string)
+        .ok_or_else(|| CdpError::Protocol("no sessionId from Chromium".into()))
+}
+
+/// Open `url` and wait for its `load` event.
+fn navigate<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    url: &str,
+    s: Option<&str>,
+) -> Result<(), CdpError> {
+    let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
+    if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
+        return Err(CdpError::Command {
+            method: "Page.navigate".into(),
+            message: format!("failed to load {url}: {err}"),
+        });
+    }
+    // The `load` event of this navigation. A `load` of the start page
+    // (about:blank) has another loaderId and does not count.
+    match (nav["frameId"].as_str(), nav["loaderId"].as_str()) {
+        (Some(frame), Some(loader)) => {
+            let mut wait = LoadWait::new(frame, loader);
+            loop {
+                let (method, p) = cdp.wait_any(
+                    &["Page.frameNavigated", "Page.lifecycleEvent"],
+                    s,
+                    |m, p| wait.wants(m, p),
+                )?;
+                if wait.done(&method, &p) {
+                    return Ok(());
+                }
+            }
+        }
+        _ => cdp.wait_event("Page.loadEventFired", s).map(|_| ()),
+    }
+}
+
+/// Run the CDP commands for one page and return the PDF bytes.
+fn print_with_cdp<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    url: &str,
+    opts: &ChromePdfOptions,
+    deadline: Instant,
+) -> Result<Vec<Vec<u8>>, CdpError> {
+    let session = attach_page(cdp)?;
     let s = Some(session.as_str());
 
     cdp.call("Page.enable", json!({}), s)?;
@@ -601,33 +709,7 @@ fn print_with_cdp<W: std::io::Write>(
         )?;
     }
 
-    let nav = cdp.call("Page.navigate", json!({ "url": url }), s)?;
-    if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
-        return Err(CdpError::Command {
-            method: "Page.navigate".into(),
-            message: format!("failed to load {url}: {err}"),
-        });
-    }
-    // The `load` event of this navigation. A `load` of the start page
-    // (about:blank) has another loaderId and does not count.
-    match (nav["frameId"].as_str(), nav["loaderId"].as_str()) {
-        (Some(frame), Some(loader)) => {
-            let mut wait = LoadWait::new(frame, loader);
-            loop {
-                let (method, p) = cdp.wait_any(
-                    &["Page.frameNavigated", "Page.lifecycleEvent"],
-                    s,
-                    |m, p| wait.wants(m, p),
-                )?;
-                if wait.done(&method, &p) {
-                    break;
-                }
-            }
-        }
-        _ => {
-            cdp.wait_event("Page.loadEventFired", s)?;
-        }
-    }
+    navigate(cdp, url, s)?;
 
     // wkhtmltopdf 0.12 runs `--run-script` right after the load, before
     // `--javascript-delay` and `--window-status`. With
@@ -790,7 +872,10 @@ fn print_numbered(
     probe["pageRanges"] = json!((n.pages + 1).to_string());
     match print(probe) {
         Ok(_) => Err(changed(format!("page {} exists", n.pages + 1))),
-        Err(CdpError::Command { .. }) => Ok(pages),
+        // Chromium: "Page range exceeds page count". Other errors go to the caller.
+        Err(CdpError::Command { message, .. }) if message.contains("exceeds page count") => {
+            Ok(pages)
+        }
         Err(e) => Err(e),
     }
 }
@@ -930,13 +1015,22 @@ fn print_pages(input: &HtmlInput, opts: &ChromePdfOptions) -> Result<Vec<Vec<u8>
     };
 
     let result = print_with_cdp(&mut cdp, &input.to_url_string(), opts, deadline);
+    finish(&mut browser, &mut cdp, result)
+}
+
+/// Close the browser after `result`. Add the Chromium log to an error.
+fn finish<T, W: std::io::Write>(
+    browser: &mut Browser,
+    cdp: &mut CdpClient<W>,
+    result: Result<T, CdpError>,
+) -> Result<T, RenderError> {
     match result {
-        Ok(pages) => {
+        Ok(value) => {
             // Ask for a clean exit. Chromium can close the pipe before it
             // replies, so the result of this call is not important.
             let _ = cdp.call("Browser.close", json!({}), None);
             browser.wait_exit(Duration::from_secs(5));
-            Ok(pages)
+            Ok(value)
         }
         // The Chromium log helps only when the browser stopped or hung.
         Err(e @ (CdpError::Closed(_) | CdpError::Timeout(_))) => Err(RenderError::RenderFailed(
@@ -1140,6 +1234,24 @@ mod tests {
         let err = print_numbered(&json!({}), n, fake_print(2, &mut calls)).unwrap_err();
         assert!(err.to_string().contains("page count changed"), "{err}");
         assert_eq!(calls, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn numbered_print_returns_other_probe_error() {
+        let n = PageNumbering {
+            first: 1,
+            total: 1,
+            pages: 1,
+        };
+        let print = |p: Value| match p["pageRanges"].as_str() {
+            Some("1") => Ok(b"1".to_vec()),
+            _ => Err(CdpError::Command {
+                method: "Page.printToPDF".into(),
+                message: "Printing failed".into(),
+            }),
+        };
+        let err = print_numbered(&json!({}), n, print).unwrap_err();
+        assert!(err.to_string().contains("Printing failed"), "{err}");
     }
 
     #[test]

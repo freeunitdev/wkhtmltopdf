@@ -86,11 +86,15 @@ impl Converter for ImageConverter {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
+                renderer.enable_javascript = self.settings.web.enable_javascript;
                 renderer
                     .render(&input)
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
             RenderBackend::Webkit => {
+                if !self.settings.web.enable_javascript {
+                    eprintln!("Warning: -n, --disable-javascript: the webkit engine ignores it");
+                }
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
                 if let Some(w) = self.settings.screen_width {
