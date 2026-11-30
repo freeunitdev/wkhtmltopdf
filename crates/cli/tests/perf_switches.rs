@@ -38,14 +38,14 @@ const RUN_SCRIPT: &str = "document.body.insertAdjacentHTML('beforeend', '<p>RUNS
 /// A colored page with the three markers and a table of `rows` rows.
 fn document(rows: usize) -> String {
     let rows: String = (1..=rows)
-        .map(|i| format!("<tr><td>строка {i}</td><td>значение {i}</td></tr>"))
+        .map(|i| format!("<tr><td>row {i}</td><td>value {i}</td></tr>"))
         .collect();
     format!(
         "<html><head><meta charset=\"utf-8\">\
          <style>th {{ background: #3060c0; color: #fff; }} td {{ color: #208020; }}</style>\
          </head><body><p id=\"h\">{HIDDEN}</p>\
          <script>document.write('<p>{JSTEXT}</p>');</script>\
-         <table border=\"1\"><thead><tr><th>Номер</th><th>Значение</th></tr></thead>\
+         <table border=\"1\"><thead><tr><th>Number</th><th>Value</th></tr></thead>\
          <tbody>{rows}</tbody></table></body></html>"
     )
 }

@@ -39,7 +39,7 @@ const HEADER: &str = "<!DOCTYPE HTML><html lang='en-US'>
 <body onload='subst()'><style>table, img, blockquote {page-break-inside: avoid;}</style>
 <table style='width: 100%'>
     <tr>
-      <td><div style=\"float: left; text-align:center;\"><p style=\"margin-block-start: 0px; margin-block-end: 0px; font-size: 7px\">ВЕРХНИЙ КОЛОНТИТУЛ</p><img width=\"70\" src=\"qr.png\" /></div></td>
+      <td><div style=\"float: left; text-align:center;\"><p style=\"margin-block-start: 0px; margin-block-end: 0px; font-size: 7px\">PAGE HEADER</p><img width=\"70\" src=\"qr.png\" /></div></td>
       <td style='text-align:right'>
         <span class='page'></span>/<span class='topage'></span>
       </td>
@@ -63,15 +63,19 @@ const PNG: &[u8] = &[
     0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
+/// Cyrillic text in the rows. The test reads it back from the PDF to check
+/// `--encoding UTF-8`.
+const CYRILLIC: &str = "Привет мир";
+
 /// A table with a header row and `rows` rows. No `<meta charset>`: the
 /// project passes `--encoding UTF-8`.
 fn report(css: &str, rows: usize) -> String {
     let rows: String = (1..=rows)
-        .map(|i| format!("<tr><td>строка {i}</td><td>Иванов Иван Иванович</td></tr>"))
+        .map(|i| format!("<tr><td>row {i}</td><td>{CYRILLIC}</td></tr>"))
         .collect();
     format!(
-        "{css}\n<!DOCTYPE html><html><head><title>Отчет</title></head><body>\
-         <table border=\"1\" style=\"width:100%\"><thead><tr><th>ШАПКА</th><th>ФИО</th></tr></thead>\
+        "{css}\n<!DOCTYPE html><html><head><title>Report</title></head><body>\
+         <table border=\"1\" style=\"width:100%\"><thead><tr><th>TABLE HEADER</th><th>Text</th></tr></thead>\
          <tbody>{rows}</tbody></table></body></html>"
     )
 }
@@ -176,9 +180,9 @@ fn full_command() {
     assert_eq!(images_per_page(&pdf), vec![1; n], "QR code on each page");
     for (i, t) in pages.iter().enumerate() {
         let p = i + 1;
-        assert!(t.contains("ВЕРХНИЙ КОЛОНТИТУЛ"), "page {p}: {t}");
-        assert!(t.contains("ШАПКА"), "page {p}: no <thead>: {t}");
-        assert!(t.contains("Иванов"), "page {p}: no Cyrillic text: {t}");
+        assert!(t.contains("PAGE HEADER"), "page {p}: {t}");
+        assert!(t.contains("TABLE HEADER"), "page {p}: no <thead>: {t}");
+        assert!(t.contains(CYRILLIC), "page {p}: no Cyrillic text: {t}");
         // The header: `subst()` fills `<span class=page>`.
         assert!(t.contains(&format!("{p}/{n}")), "page {p}: header: {t}");
         // The footer: the last `--footer-right` wins, as in 0.12.
@@ -250,6 +254,6 @@ fn thead_with_important_rule() {
     let pages = page_texts(&pdf);
     assert!(pages.len() > 1, "the table must take more than one page");
     for (i, t) in pages.iter().enumerate() {
-        assert!(t.contains("ШАПКА"), "page {}: {t}", i + 1);
+        assert!(t.contains("TABLE HEADER"), "page {}: {t}", i + 1);
     }
 }

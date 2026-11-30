@@ -7,12 +7,12 @@
 mod common;
 use common::*;
 
-const HEADER: &str = "ШАПКА";
+const HEADER: &str = "HEADER";
 
 /// A table with one header row and enough rows for several pages.
 fn table(style: &str) -> String {
     let rows: String = (1..=200)
-        .map(|i| format!("<tr><td>строка {i}</td></tr>"))
+        .map(|i| format!("<tr><td>row {i}</td></tr>"))
         .collect();
     format!(
         "<html><head><meta charset=\"utf-8\"><style>{style}</style></head><body>\

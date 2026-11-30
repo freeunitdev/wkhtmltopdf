@@ -217,7 +217,7 @@ fn thead_nested() {
     let Some(pages) = render(name) else { return };
     assert!(pages.len() > 1, "{}: expected several pages", name);
     assert_no_overlapping_words(name, &pages);
-    assert_header_followed_by_rows(name, &pages, "Показатель");
+    assert_header_followed_by_rows(name, &pages, "Item");
 }
 
 /// A table without `<thead>` must keep the old page-break behaviour.
