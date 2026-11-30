@@ -267,8 +267,8 @@ pub fn convert_raw(dir: &Path, args: &[&str], input: &Path) -> (Output, PathBuf)
     (run(&all), out)
 }
 
-/// RGB of the pixel at (`x`, `y`) percent of page 1, rendered at 20 dpi.
-pub fn pixel(pdf: &Path, x: f64, y: f64) -> (u8, u8, u8) {
+/// Page 1 rendered at 20 dpi: width, height and RGB bytes.
+fn render(pdf: &Path) -> (usize, usize, Vec<u8>) {
     let o = Command::new("pdftoppm")
         .args(["-r", "20", "-f", "1", "-l", "1"])
         .arg(pdf)
@@ -291,10 +291,26 @@ pub fn pixel(pdf: &Path, x: f64, y: f64) -> (u8, u8, u8) {
     pos += 1;
     let w: usize = fields[1].parse().unwrap();
     let h: usize = fields[2].parse().unwrap();
+    (w, h, data[pos..].to_vec())
+}
+
+/// RGB of the pixel at (`x`, `y`) percent of page 1, rendered at 20 dpi.
+pub fn pixel(pdf: &Path, x: f64, y: f64) -> (u8, u8, u8) {
+    let (w, h, rgb) = render(pdf);
     let px = ((w as f64 * x / 100.0) as usize).min(w - 1);
     let py = ((h as f64 * y / 100.0) as usize).min(h - 1);
-    let i = pos + (py * w + px) * 3;
-    (data[i], data[i + 1], data[i + 2])
+    let i = (py * w + px) * 3;
+    (rgb[i], rgb[i + 1], rgb[i + 2])
+}
+
+/// Pixels of the row at `y` percent of page 1, rendered at 20 dpi.
+pub fn pixel_row(pdf: &Path, y: f64) -> Vec<(u8, u8, u8)> {
+    let (w, h, rgb) = render(pdf);
+    let py = ((h as f64 * y / 100.0) as usize).min(h - 1);
+    rgb[py * w * 3..(py + 1) * w * 3]
+        .chunks(3)
+        .map(|c| (c[0], c[1], c[2]))
+        .collect()
 }
 
 /// Number of image XObjects in the file.

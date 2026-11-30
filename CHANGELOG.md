@@ -36,6 +36,15 @@ v0.14.0 (unreleased)
   `[subsection]` are empty, with a warning.
 * `--header-html` and `--footer-html` accept only local files.  Scripts
   are removed and local images are embedded.
+* An HTML header or footer has the scale of the body, as in 0.12.  The
+  engine measures the band after its images load.  If the band and
+  `--header-spacing` need more space than the margin, the margin becomes
+  larger.  Before, a tall band was cut at the margin.
+* The default font of `standard`, `serif` and `sans-serif` is the
+  fontconfig match of Helvetica, as in Qt WebKit.  Before, Chromium used
+  a serif font.  `monospace` does not change.
+* A table with `rules` and without `frame` or `border` keeps its outer
+  cell borders, as in 0.12.
 * Smart shrinking follows Qt WebKit (factor 1.25 to 2.0).  Text and table
   pages have the same page count as wkhtmltopdf 0.12.  Chromium also
   shrinks too-wide content with `--disable-smart-shrinking`.

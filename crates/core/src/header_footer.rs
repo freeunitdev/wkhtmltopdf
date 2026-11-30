@@ -66,13 +66,53 @@ pub fn template(
 ) -> Result<Option<String>, String> {
     let has_text = band.left.is_some() || band.center.is_some() || band.right.is_some();
     let inner = if let Some(src) = band.html {
-        html_band(src, encoding)?
+        // wkhtmltopdf 0.12 renders an HTML band as a web page, with the
+        // scale of the body. The marker gets this scale in [`fit`].
+        format!(
+            "<div {ZOOM_ATTR}=\"\" style=\"zoom:1\">{}</div>",
+            html_band(src, encoding)?
+        )
     } else if has_text || band.line {
         text_band(band)
     } else {
         return Ok(None);
     };
     Ok(Some(wrap(&inner, band, edge, margins)))
+}
+
+/// Attribute of the box with the band content, the line and the spacing.
+/// Its height is the margin that the band needs.
+pub const GAP_ATTR: &str = "data-wk-gap";
+
+/// Attribute of the box that gets the scale of an HTML band.
+const ZOOM_ATTR: &str = "data-wk-zoom";
+
+/// Set the scale of an HTML band and the height of the margin box.
+///
+/// `template` is a result of [`template`]. The band content follows the
+/// markers, so only the first match of each marker is changed.
+pub fn fit(template: &str, zoom: f64, height_mm: f64) -> String {
+    let mut t = template.to_string();
+    let zoom_marker = format!("{ZOOM_ATTR}=\"\" style=\"zoom:1\"");
+    if let Some(at) = t.find(&zoom_marker) {
+        let zoom = if zoom.is_finite() && zoom > 0.0 {
+            zoom
+        } else {
+            1.0
+        };
+        t.replace_range(
+            at..at + zoom_marker.len(),
+            &format!("{ZOOM_ATTR}=\"\" style=\"zoom:{zoom}\""),
+        );
+    }
+    // `height:` of the margin box is the first one in the template.
+    if let Some(start) = t.find(";height:") {
+        let from = start + ";height:".len();
+        if let Some(len) = t[from..].find("mm;") {
+            t.replace_range(from..from + len, &format!("{height_mm}"));
+        }
+    }
+    t
 }
 
 /// Put the band content in the margin box of the page.
@@ -108,7 +148,7 @@ fn wrap(inner: &str, band: &Band, edge: Edge, m: Margins) -> String {
          padding:0 {r}mm 0 {l}mm;display:flex;flex-direction:column;\
          justify-content:{justify};font-family:'{font}';font-size:{size}pt;\
          -webkit-print-color-adjust:exact;print-color-adjust:exact\">\
-         <div style=\"{line}{gap}:{spacing}mm\">{inner}</div></div>",
+         <div {GAP_ATTR}=\"\" style=\"{line}{gap}:{spacing}mm\">{inner}</div></div>",
         l = m.left,
         r = m.right,
         spacing = band.spacing_mm.max(0.0),
@@ -848,5 +888,43 @@ mod tests {
             err.contains("invalid encoding name 'no-such-charset'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn fit_sets_zoom_and_height_of_html_band() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.html");
+        std::fs::write(&path, "<body><p style=\"height:1mm;\">x</p></body>").unwrap();
+        let b = Band {
+            html: Some(path.to_str().unwrap()),
+            spacing_mm: 5.0,
+            ..band()
+        };
+        let t = template(&b, Edge::Header, M, None).unwrap().unwrap();
+        assert!(t.contains(GAP_ATTR), "{t}");
+        assert!(t.contains("data-wk-zoom=\"\" style=\"zoom:1\""), "{t}");
+        let f = fit(&t, 0.8, 25.1);
+        assert!(f.contains("data-wk-zoom=\"\" style=\"zoom:0.8\""), "{f}");
+        assert!(f.contains(";height:25.1mm;"), "{f}");
+        assert!(!f.contains("height:20mm"), "{f}");
+        // The band content keeps its own height.
+        assert!(f.contains("<p style=\"height:1mm;\">x</p>"), "{f}");
+        // A bad zoom does not break the style.
+        assert!(fit(&t, f64::NAN, 20.0).contains("style=\"zoom:1\""));
+        assert!(fit(&t, 0.0, 20.0).contains("style=\"zoom:1\""));
+    }
+
+    #[test]
+    fn fit_on_text_band_changes_only_height() {
+        let b = Band {
+            left: Some("x"),
+            ..band()
+        };
+        let t = template(&b, Edge::Footer, M, None).unwrap().unwrap();
+        assert!(!t.contains("data-wk-zoom"), "{t}");
+        let f = fit(&t, 0.8, 30.0);
+        assert!(!f.contains("zoom"), "{f}");
+        assert!(f.contains(";height:30mm;"), "{f}");
+        assert_eq!(f.replace(";height:30mm;", ";height:15mm;"), t);
     }
 }

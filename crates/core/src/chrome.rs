@@ -352,6 +352,12 @@ const SCALE_RANGE: (f64, f64) = (0.1, 2.0);
 /// own cascade layer (see [`first_style_js`]).
 pub const REPEAT_TABLE_HEADERS_CSS: &str = "thead, tfoot { break-inside: avoid; }";
 
+/// Blink gives `<table rules>` without `frame` and `border` the border
+/// style `hidden`. The hidden table border wins over the outer borders of
+/// the cells, so only the lines between the cells are printed. Qt WebKit
+/// of wkhtmltopdf 0.12 prints the outer borders of the cells too.
+pub const TABLE_RULES_CSS: &str = "table[rules]:not([frame]):not([border]) { border-style: none; }";
+
 /// A script that adds `css` as the first style of the document, inside the
 /// cascade layer `layer`.
 ///
@@ -376,12 +382,7 @@ pub fn first_style_js(layer: &str, css: &str) -> String {
 
 /// Width of the printable area in CSS pixels (96 per inch).
 pub fn printable_width_px(opts: &ChromePdfOptions) -> f64 {
-    let paper = if opts.landscape {
-        opts.page_height_inches
-    } else {
-        opts.page_width_inches
-    };
-    ((paper - opts.margin_left_inches - opts.margin_right_inches) * 96.0).max(1.0)
+    (paper_width_px(opts) - (opts.margin_left_inches + opts.margin_right_inches) * 96.0).max(1.0)
 }
 
 fn zoom_of(opts: &ChromePdfOptions) -> f64 {
@@ -682,6 +683,7 @@ fn print_with_cdp<W: std::io::Write>(
         json!({ "enabled": true }),
         s,
     )?;
+    set_font_families(cdp, s)?;
     if !opts.print_media_type {
         // wkhtmltopdf 0.12 renders with the screen media type.
         cdp.call(
@@ -756,6 +758,8 @@ fn print_with_cdp<W: std::io::Write>(
         let js = first_style_js("wkhtmltopdf-thead", REPEAT_TABLE_HEADERS_CSS);
         evaluate(cdp, &js, s, "thead")?;
     }
+    let js = first_style_js("wkhtmltopdf-rules", TABLE_RULES_CSS);
+    evaluate(cdp, &js, s, "rules")?;
 
     let content_width = if opts.smart_shrinking {
         let r = cdp.call(
@@ -778,10 +782,168 @@ fn print_with_cdp<W: std::io::Write>(
     }
     let mut params = print_to_pdf_params(opts);
     params["scale"] = json!(scale);
+    fit_bands(cdp, opts, &mut params)?;
     match opts.numbering {
         None => Ok(vec![print_page(cdp, params, s)?]),
         Some(n) => print_numbered(&params, n, |p| print_page(cdp, p, s)),
     }
+}
+
+/// wkhtmltopdf 0.12 (Qt WebKit) prints the default font, `serif` and
+/// `sans-serif` with the font that fontconfig gives for Helvetica.
+/// Chromium prints the default font with Times and does not use the
+/// fontconfig substitutes, so the family name comes from `fc-match`.
+/// `monospace` stays: Qt WebKit also prints it with Helvetica, but this
+/// breaks the alignment of code.
+fn qt_font_family() -> &'static str {
+    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        std::process::Command::new("fc-match")
+            .args(["-f", "%{family[0]}", "Helvetica"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| "Helvetica".into())
+    })
+}
+
+/// Use the font families of wkhtmltopdf 0.12 in the page of session `s`.
+/// The header and footer templates use them too.
+fn set_font_families<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    s: Option<&str>,
+) -> Result<(), CdpError> {
+    let family = qt_font_family();
+    cdp.call(
+        "Page.setFontFamilies",
+        json!({ "fontFamilies": {
+            "standard": family,
+            "serif": family,
+            "sansSerif": family,
+        }}),
+        s,
+    )?;
+    Ok(())
+}
+
+/// Paper width in CSS pixels (96 per inch), after the rotation.
+fn paper_width_px(opts: &ChromePdfOptions) -> f64 {
+    let paper = if opts.landscape {
+        opts.page_height_inches
+    } else {
+        opts.page_width_inches
+    };
+    paper * 96.0
+}
+
+/// wkhtmltopdf 0.12 measures the header and the footer with their images.
+/// If a band is higher than its margin, the margin becomes the band height
+/// plus the spacing. An HTML band gets the scale of a body that fits the
+/// page: `--zoom`, and the smart shrinking factor when it is on.
+fn fit_bands<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    opts: &ChromePdfOptions,
+    params: &mut Value,
+) -> Result<(), CdpError> {
+    use crate::header_footer::{fit, GAP_ATTR};
+    let (zoom, _) = print_scale(opts, Some(0.0));
+    for (key, margin) in [
+        ("headerTemplate", "marginTop"),
+        ("footerTemplate", "marginBottom"),
+    ] {
+        let Some(template) = params[key].as_str().filter(|t| t.contains(GAP_ATTR)) else {
+            continue;
+        };
+        let margin_mm = params[margin].as_f64().unwrap_or(0.0) * 25.4;
+        let zoomed = fit(template, zoom, margin_mm);
+        let band_mm = band_height_px(cdp, opts, &zoomed)? * 25.4 / 96.0;
+        if band_mm > margin_mm {
+            params[key] = json!(fit(template, zoom, band_mm));
+            params[margin] = json!(band_mm / 25.4);
+        } else {
+            params[key] = json!(zoomed);
+        }
+    }
+    Ok(())
+}
+
+/// Height in CSS pixels of the band content with the line and the spacing.
+/// The template is opened in a new tab as wide as the paper. The `load`
+/// event comes after the images, so their size is known.
+fn band_height_px<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    opts: &ChromePdfOptions,
+    template: &str,
+) -> Result<f64, CdpError> {
+    let target = cdp.call("Target.createTarget", json!({ "url": "about:blank" }), None)?
+        ["targetId"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("no targetId from Chromium".into()))?
+        .to_string();
+    let result = measure_in_target(cdp, opts, &target, template);
+    // The tab is not needed after the measurement.
+    let _ = cdp.call("Target.closeTarget", json!({ "targetId": target }), None);
+    result
+}
+
+fn measure_in_target<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    opts: &ChromePdfOptions,
+    target: &str,
+    template: &str,
+) -> Result<f64, CdpError> {
+    use crate::header_footer::GAP_ATTR;
+    let attached = cdp.call(
+        "Target.attachToTarget",
+        json!({ "targetId": target, "flatten": true }),
+        None,
+    )?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CdpError::Protocol("no sessionId from Chromium".into()))?
+        .to_string();
+    let s = Some(session.as_str());
+    cdp.call("Page.enable", json!({}), s)?;
+    cdp.call(
+        "Page.setLifecycleEventsEnabled",
+        json!({ "enabled": true }),
+        s,
+    )?;
+    set_font_families(cdp, s)?;
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": paper_width_px(opts).round() as i64,
+            "height": 600,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+        }),
+        s,
+    )?;
+    let doc = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>\
+         <body style=\"margin:0\">{template}</body></html>"
+    );
+    let url = format!(
+        "data:text/html;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(doc)
+    );
+    navigate(cdp, &url, s)?;
+    let r = cdp.call(
+        "Runtime.evaluate",
+        json!({
+            "expression": format!(
+                "(() => {{ const e = document.querySelector('[{GAP_ATTR}]'); \
+                 return e ? e.getBoundingClientRect().height : 0; }})()"
+            ),
+            "returnByValue": true,
+        }),
+        s,
+    )?;
+    Ok(r["result"]["value"].as_f64().unwrap_or(0.0))
 }
 
 /// Run `script` in the page. An exception of the script is a warning,
