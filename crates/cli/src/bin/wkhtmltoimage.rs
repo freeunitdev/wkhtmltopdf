@@ -133,7 +133,11 @@ pub struct Cli {
     pub javascript_delay: Option<u32>,
 
     /// Do not allow web pages to run JavaScript.
-    #[arg(long = "disable-javascript", overrides_with = "enable_javascript")]
+    #[arg(
+        long = "disable-javascript",
+        short = 'n',
+        overrides_with = "enable_javascript"
+    )]
     pub disable_javascript: bool,
 
     /// Allow web pages to run JavaScript [default: enabled].
@@ -518,6 +522,12 @@ mod tests {
     // -----------------------------------------------------------------------
     // JavaScript flags
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn disable_javascript_short_flag() {
+        let cli = parse(&["wkhtmltoimage", "-n", "in.html", "out.png"]);
+        assert!(cli.disable_javascript);
+    }
 
     #[test]
     fn disable_javascript_flag() {

@@ -40,6 +40,21 @@ v0.14.0 (unreleased)
   `@page { size }` wins over the page switches.
 * A warning is printed if no font with Cyrillic glyphs is installed.
 * Several input files are merged into one valid page tree.
+* `<thead>` and `<tfoot>` are repeated on each page, as in 0.12, also
+  with the `screen` media type.  An author rule for `break-inside` wins.
+* `-n`, `--disable-javascript` turn off the scripts of the page.  The
+  short form `-n` is accepted again, also by `wkhtmltoimage`.
+* `--run-script` runs after the load, before `--javascript-delay` and
+  `--window-status`, in the order of the switches.  An error in a script
+  is a warning.  With `-n`, the scripts do not run, as in 0.12.
+* `--user-style-sheet` accepts a path, a `file://` URL or an `http(s)://`
+  URL.  The style sheet has the cascade of a user style sheet: a normal
+  author rule wins, an `!important` rule of the style sheet wins over an
+  `!important` author rule.  The style sheet is added after the load.  A
+  style sheet that does not load is a warning, as in 0.12.
+* `-g`, `--grayscale` makes each page gray for all engines.  Text stays
+  text.  The PDF keeps the colors and covers each page with a gray layer
+  in the `Color` blend mode.  The gray levels differ a little from 0.12.
 
 ### Changes
 * Crates updated for RustSec advisories (`lopdf` 0.42).

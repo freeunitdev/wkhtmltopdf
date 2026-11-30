@@ -65,10 +65,12 @@ delay to WebKitGTK. No automatic test covers these options yet.
 | `--encoding` | ❌ ignored | ✅ applied to a file without `<meta charset>` |
 | `--no-background` | ❌ ignored, backgrounds are always printed | ✅ applied |
 | `--print-media-type` | ❌ ignored | ✅ applied. Without it, the page uses the `screen` media type |
-| `--grayscale` | ❌ ignored | ❌ ignored |
+| `-g`, `--grayscale` | ⚠️ applied, no test | ✅ applied. Each page gets a gray layer, text stays text |
+| `--user-style-sheet` | ❌ ignored | ✅ applied with the cascade of a user style sheet |
+| `--run-script` | ❌ ignored | ✅ applied after the load. Not applied with `-n` |
 | `toc`, `--outline` | ❌ ignored | ❌ ignored |
 | `--cookie`, `--custom-header`, `--username`, `--password`, `--post` | ❌ ignored | ❌ ignored |
-| `--disable-javascript` | ❌ ignored | ❌ ignored, JavaScript always runs |
+| `-n`, `--disable-javascript` | ❌ ignored | ✅ applied |
 | `--copies`, `--page-offset`, `--title` | ❌ ignored | ❌ ignored |
 
 Rows change to ✅ when the option works and has a test.

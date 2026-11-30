@@ -57,7 +57,8 @@ following in mind:
 - **JavaScript** – JavaScript is enabled by default because many pages require
   it to render correctly.  When rendering untrusted HTML, consider setting
   `enable_javascript = false` on `HeadlessRenderer` (or passing
-  `--disable-javascript` / `--no-javascript` on the CLI).
+  `-n` / `--disable-javascript` on the CLI).  The `chrome` engine applies
+  this switch.
 
 ### File-path handling
 

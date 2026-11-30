@@ -181,6 +181,12 @@ pub struct ChromePdfOptions {
     pub print_media_type: bool,
     /// Wait until `window.status` has this value before printing.
     pub window_status: Option<String>,
+    /// Let the page run JavaScript (`--disable-javascript` sets false).
+    pub enable_javascript: bool,
+    /// Text of the user style sheet (`--user-style-sheet`).
+    pub user_style_sheet: Option<String>,
+    /// Scripts to run after the page loads (`--run-script`), in order.
+    pub run_scripts: Vec<String>,
     /// Encoding for local pages without a charset (`--encoding`).
     pub default_encoding: Option<String>,
     /// `--zoom`: content scale factor.
@@ -238,6 +244,9 @@ impl Default for ChromePdfOptions {
             generate_tagged_pdf: false,
             print_media_type: false,
             window_status: None,
+            enable_javascript: true,
+            user_style_sheet: None,
+            run_scripts: Vec::new(),
             default_encoding: None,
             zoom: 1.0,
             smart_shrinking: true,
@@ -257,6 +266,37 @@ pub const MIN_SHRINK: f64 = 1.25;
 pub const MAX_SHRINK: f64 = 2.0;
 /// Range of the `scale` parameter of `Page.printToPDF`.
 const SCALE_RANGE: (f64, f64) = (0.1, 2.0);
+
+/// Blink repeats `<thead>` and `<tfoot>` on each page only when they have
+/// `break-inside: avoid`. Its user agent style sheet sets this rule only
+/// for `@media print`. With the `screen` media type of wkhtmltopdf 0.12,
+/// the rule is lost, and the table header is printed on page 1 only.
+///
+/// The backend adds the rule as the first style of the document, in its
+/// own cascade layer (see [`first_style_js`]).
+pub const REPEAT_TABLE_HEADERS_CSS: &str = "thead, tfoot { break-inside: avoid; }";
+
+/// A script that adds `css` as the first style of the document, inside the
+/// cascade layer `layer`.
+///
+/// A normal rule of the author is not in a layer, so it wins over the
+/// layer. An `!important` rule of the layer wins over an `!important`
+/// rule of the author. This is the cascade of a user style sheet, as in
+/// wkhtmltopdf 0.12. The `style` attribute of an element still wins.
+/// An earlier layer has a lower priority: the last inserted style is the
+/// first in the document.
+pub fn first_style_js(layer: &str, css: &str) -> String {
+    let css = format!("@layer {layer} {{\n{css}\n}}");
+    format!(
+        "(() => {{\
+         const s = document.createElement('style');\
+         s.textContent = {};\
+         const p = document.head || document.documentElement;\
+         if (p) {{ p.insertBefore(s, p.firstChild); }}\
+         }})()",
+        Value::String(css.to_string())
+    )
+}
 
 /// Width of the printable area in CSS pixels (96 per inch).
 pub fn printable_width_px(opts: &ChromePdfOptions) -> f64 {
@@ -537,6 +577,16 @@ fn print_with_cdp<W: std::io::Write>(
         )?;
     }
 
+    if !opts.enable_javascript {
+        // Scripts of the page do not run. `Runtime.evaluate` of the
+        // backend still runs.
+        cdp.call(
+            "Emulation.setScriptExecutionDisabled",
+            json!({ "value": true }),
+            s,
+        )?;
+    }
+
     if opts.smart_shrinking {
         // Lay out the page as wide as Qt WebKit does, to measure it.
         cdp.call(
@@ -579,6 +629,19 @@ fn print_with_cdp<W: std::io::Write>(
         }
     }
 
+    // wkhtmltopdf 0.12 runs `--run-script` right after the load, before
+    // `--javascript-delay` and `--window-status`. With
+    // `--disable-javascript`, 0.12 does not run them.
+    if let Some(css) = &opts.user_style_sheet {
+        let js = first_style_js("wkhtmltopdf-user", css);
+        evaluate(cdp, &js, s, "--user-style-sheet")?;
+    }
+    if opts.enable_javascript {
+        for script in &opts.run_scripts {
+            evaluate(cdp, script, s, "--run-script")?;
+        }
+    }
+
     let delay = Duration::from_millis(opts.js_delay as u64);
     let left = deadline.saturating_duration_since(Instant::now());
     std::thread::sleep(delay.min(left));
@@ -598,6 +661,12 @@ fn print_with_cdp<W: std::io::Write>(
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    if !opts.print_media_type {
+        // Inserted after the user style sheet: its layer is lower.
+        let js = first_style_js("wkhtmltopdf-thead", REPEAT_TABLE_HEADERS_CSS);
+        evaluate(cdp, &js, s, "thead")?;
     }
 
     let content_width = if opts.smart_shrinking {
@@ -625,6 +694,25 @@ fn print_with_cdp<W: std::io::Write>(
         None => Ok(vec![print_page(cdp, params, s)?]),
         Some(n) => print_numbered(&params, n, |p| print_page(cdp, p, s)),
     }
+}
+
+/// Run `script` in the page. An exception of the script is a warning,
+/// as in wkhtmltopdf 0.12: the conversion goes on.
+fn evaluate<W: std::io::Write>(
+    cdp: &mut CdpClient<W>,
+    script: &str,
+    session: Option<&str>,
+    what: &str,
+) -> Result<(), CdpError> {
+    let r = cdp.call("Runtime.evaluate", json!({ "expression": script }), session)?;
+    if let Some(e) = r.get("exceptionDetails") {
+        let text = e["exception"]["description"]
+            .as_str()
+            .or_else(|| e["text"].as_str())
+            .unwrap_or("exception");
+        eprintln!("Warning: {what}: {text}");
+    }
+    Ok(())
 }
 
 /// Waits for the `load` of the main frame. A script can start a new
@@ -1123,5 +1211,22 @@ mod tests {
         let mut w = LoadWait::new("F", "L1");
         assert!(!w.done("Page.lifecycleEvent", &load("F", "blank")));
         assert!(w.done("Page.lifecycleEvent", &load("F", "L1")));
+    }
+
+    #[test]
+    fn first_style_js_quotes_the_css() {
+        let css = "p::before { content: \"a'b\\\n</style>\"; }";
+        let js = first_style_js("wkhtmltopdf-user", css);
+        let expected = Value::String(format!("@layer wkhtmltopdf-user {{\n{css}\n}}"));
+        assert!(js.contains(&expected.to_string()), "{js}");
+        assert!(js.contains("insertBefore(s, p.firstChild)"), "{js}");
+    }
+
+    #[test]
+    fn options_run_javascript_by_default() {
+        let o = ChromePdfOptions::default();
+        assert!(o.enable_javascript);
+        assert!(o.user_style_sheet.is_none());
+        assert!(o.run_scripts.is_empty());
     }
 }

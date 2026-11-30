@@ -22,8 +22,8 @@ use printpdf::{
 use thiserror::Error;
 use wkhtmltopdf_core::{ConvertError, Converter};
 use wkhtmltopdf_settings::{
-    HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal, PdfObject,
-    ProxyType, TableOfContent, Unit, UnitReal,
+    ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
+    PdfObject, ProxyType, TableOfContent, Unit, UnitReal,
 };
 
 // ---------------------------------------------------------------------------
@@ -104,6 +104,13 @@ impl PdfConverter {
             js_delay: object.load.js_delay,
             print_media_type: object.load.print_media_type,
             window_status: object.load.window_status.clone(),
+            enable_javascript: object.web.enable_javascript,
+            user_style_sheet: object
+                .web
+                .user_style_sheet
+                .as_deref()
+                .and_then(|src| user_style_sheet(src, &object.load)),
+            run_scripts: object.load.run_script.clone(),
             default_encoding: object.web.default_encoding.clone(),
             zoom: object.load.zoom,
             smart_shrinking: object.web.enable_intelligent_shrinking,
@@ -239,6 +246,102 @@ impl PdfConverter {
         }
 
         merge_pdfs(&pdf_parts).map_err(|e| ConvertError::Render(format!("merge Chrome PDFs: {e}")))
+    }
+}
+
+/// Name of the graphics state that [`grayscale_pdf`] adds to each page.
+const GRAY_STATE: &[u8] = b"WkhtmltopdfGray";
+
+/// Make each page of `pdf` gray (`--grayscale`).
+///
+/// A gray rectangle with the `Color` blend mode covers each page. The
+/// result has the luminosity of the page and no hue, so text, vector
+/// graphics and images become gray. Text stays text. A CSS filter on the
+/// page is not used: Chromium prints a filtered page as one image.
+fn grayscale_pdf(pdf: &[u8]) -> Result<Vec<u8>, lopdf::Error> {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut doc = Document::load_mem(pdf)?;
+    let state = doc.add_object(dictionary! {
+        "Type" => "ExtGState",
+        "BM" => "Color",
+        "ca" => 1,
+        "CA" => 1,
+    });
+    for page_id in doc.get_pages().into_values().collect::<Vec<_>>() {
+        let media_box = page_box(&doc, page_id)?;
+        let (x0, y0, x1, y1) = (media_box[0], media_box[1], media_box[2], media_box[3]);
+        let (w, h) = (x1 - x0, y1 - y0);
+        // Chromium leaves the page background transparent. In the isolated
+        // group, the Color blend over a transparent backdrop gives the gray
+        // of the cover, so the page gets a white background first.
+        let fill = format!("q 1 g {x0} {y0} {w} {h} re f Q q\n");
+        let open = doc.add_object(Stream::new(dictionary! {}, fill.into_bytes()));
+        let cover = format!(
+            "Q q /{} gs 0.5 g {x0} {y0} {w} {h} re f Q\n",
+            String::from_utf8_lossy(GRAY_STATE)
+        );
+        let close = doc.add_object(Stream::new(dictionary! {}, cover.into_bytes()));
+
+        // The resources of the page, with the graphics state.
+        let mut resources = match doc.get_page_resources(page_id)? {
+            (Some(d), _) => d.clone(),
+            (None, ids) => match ids.first() {
+                Some(id) => doc.get_dictionary(*id)?.clone(),
+                None => lopdf::Dictionary::new(),
+            },
+        };
+        let mut states = match resources.get(b"ExtGState") {
+            Ok(Object::Reference(id)) => doc.get_dictionary(*id)?.clone(),
+            Ok(Object::Dictionary(d)) => d.clone(),
+            _ => lopdf::Dictionary::new(),
+        };
+        states.set(GRAY_STATE, Object::Reference(state));
+        resources.set("ExtGState", Object::Dictionary(states));
+
+        let page = doc.get_dictionary_mut(page_id)?;
+        let mut contents = vec![Object::Reference(open)];
+        match page.get(b"Contents") {
+            Ok(Object::Array(a)) => contents.extend(a.iter().cloned()),
+            Ok(c) => contents.push(c.clone()),
+            Err(_) => {}
+        }
+        contents.push(Object::Reference(close));
+        page.set("Contents", Object::Array(contents));
+        page.set("Resources", Object::Dictionary(resources));
+        if !page.has(b"Group") {
+            page.set(
+                "Group",
+                dictionary! { "Type" => "Group", "S" => "Transparency", "CS" => "DeviceRGB" },
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf)?;
+    Ok(buf)
+}
+
+/// The `MediaBox` of a page, also when the page inherits it.
+fn page_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<[f32; 4], lopdf::Error> {
+    let mut node = doc.get_dictionary(page_id)?;
+    loop {
+        if let Ok(b) = node.get(b"MediaBox") {
+            let b = match b {
+                lopdf::Object::Reference(id) => doc.get_object(*id)?,
+                other => other,
+            };
+            let v: Vec<f32> = b
+                .as_array()?
+                .iter()
+                .map(|o| o.as_float().or_else(|_| o.as_i64().map(|i| i as f32)))
+                .collect::<Result<_, _>>()?;
+            if let [x0, y0, x1, y1] = v[..] {
+                return Ok([x0, y0, x1, y1]);
+            }
+            return Err(lopdf::Error::DictKey("MediaBox".into()));
+        }
+        let parent = node.get(b"Parent")?.as_reference()?;
+        node = doc.get_dictionary(parent)?;
     }
 }
 
@@ -460,6 +563,18 @@ impl Converter for PdfConverter {
     /// The resulting pages are assembled into a single document with the
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
+        let pdf = self.convert_backend()?;
+        if self.global.color_mode == ColorMode::Grayscale {
+            return grayscale_pdf(&pdf)
+                .map_err(|e| ConvertError::Render(format!("grayscale PDF: {e}")));
+        }
+        Ok(pdf)
+    }
+}
+
+impl PdfConverter {
+    /// The PDF of the selected backend, in color.
+    fn convert_backend(&self) -> Result<Vec<u8>, ConvertError> {
         // -----------------------------------------------------------------------
         // Browser-based backends: delegate PDF generation to an external engine.
         // -----------------------------------------------------------------------
@@ -728,6 +843,26 @@ fn fetch_html(source: &str, load: &LoadPage) -> Result<String, ConvertError> {
     } else {
         validate_local_path(source)?;
         std::fs::read_to_string(source).map_err(ConvertError::Io)
+    }
+}
+
+/// The text of the user style sheet: an `http(s)://` URL, a `file://`
+/// URL or a local path. wkhtmltopdf 0.12 ignores a style sheet that does
+/// not load. Here the conversion also goes on, with a warning.
+fn user_style_sheet(src: &str, load: &LoadPage) -> Option<String> {
+    let text = if src.starts_with("http://") || src.starts_with("https://") {
+        fetch_html(src, load)
+    } else {
+        wkhtmltopdf_core::header_footer::local_path(src)
+            .map_err(ConvertError::Render)
+            .and_then(|p| std::fs::read_to_string(p).map_err(ConvertError::Io))
+    };
+    match text {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("Warning: --user-style-sheet {src}: {e}");
+            None
+        }
     }
 }
 
@@ -2549,5 +2684,165 @@ mod tests {
         assert!(validate_local_path("../sensitive/file.txt").is_err());
         assert!(validate_local_path("/tmp/../outside/file.txt").is_err());
         assert!(validate_local_path("safe/../../escape.html").is_err());
+    }
+
+    #[test]
+    fn chrome_options_carry_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("user.css");
+        std::fs::write(&css, "p { color: red; }").unwrap();
+        let mut object = PdfObject::default();
+        object.web.enable_javascript = false;
+        object.web.user_style_sheet = Some(css.to_str().unwrap().to_string());
+        object.load.run_script = vec!["a()".into(), "b()".into()];
+        let o = PdfConverter::new(PdfGlobal::default()).chrome_options(&object);
+        assert!(!o.enable_javascript);
+        assert_eq!(o.user_style_sheet.as_deref(), Some("p { color: red; }"));
+        assert_eq!(o.run_scripts, vec!["a()", "b()"]);
+    }
+
+    #[test]
+    fn user_style_sheet_path_url_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("a b.css");
+        std::fs::write(&css, "h1 {}").unwrap();
+        let load = LoadPage::default();
+        let path = css.to_str().unwrap();
+        assert_eq!(user_style_sheet(path, &load).as_deref(), Some("h1 {}"));
+        let url = format!("file://{}", path.replace(' ', "%20"));
+        assert_eq!(user_style_sheet(&url, &load).as_deref(), Some("h1 {}"));
+        let missing = dir.path().join("missing.css");
+        assert_eq!(user_style_sheet(missing.to_str().unwrap(), &load), None);
+    }
+
+    /// A PDF with two pages. The pages inherit `MediaBox` and `Resources`
+    /// from the page tree. The resources have an `ExtGState` reference.
+    fn two_page_pdf() -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let gs = doc.add_object(dictionary! { "Type" => "ExtGState", "ca" => 0.5 });
+        let states = doc.add_object(dictionary! { "G0" => Object::Reference(gs) });
+        let resources = doc.add_object(dictionary! { "ExtGState" => Object::Reference(states) });
+        let mut kids = Vec::new();
+        for _ in 0..2 {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+            ));
+            kids.push(Object::Reference(doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content),
+            })));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 2,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+                "Resources" => Object::Reference(resources),
+            }),
+        );
+        let catalog = doc.add_object(
+            dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages_id) },
+        );
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn grayscale_pdf_covers_each_page() {
+        use lopdf::{Document, Object};
+        let doc = Document::load_mem(&grayscale_pdf(&two_page_pdf()).unwrap()).unwrap();
+        let pages: Vec<_> = doc.get_pages().into_values().collect();
+        assert_eq!(pages.len(), 2);
+        for id in pages {
+            let page = doc.get_dictionary(id).unwrap();
+            let contents = page.get(b"Contents").unwrap().as_array().unwrap();
+            assert_eq!(contents.len(), 3, "open, page, cover");
+            let stream = |o: &Object| {
+                let id = o.as_reference().unwrap();
+                String::from_utf8(
+                    doc.get_object(id)
+                        .unwrap()
+                        .as_stream()
+                        .unwrap()
+                        .content
+                        .clone(),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                stream(&contents[0]),
+                "q 1 g 0 0 200 100 re f Q q\n",
+                "a white background under the page content"
+            );
+            assert!(
+                stream(&contents[1]).contains("rg"),
+                "the page content stays"
+            );
+            assert_eq!(
+                stream(&contents[2]),
+                "Q q /WkhtmltopdfGray gs 0.5 g 0 0 200 100 re f Q\n"
+            );
+            let states = page
+                .get(b"Resources")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"ExtGState")
+                .unwrap()
+                .as_dict()
+                .unwrap();
+            assert!(states.has(b"G0"), "the old graphics states stay");
+            let gray = doc
+                .get_dictionary(states.get(GRAY_STATE).unwrap().as_reference().unwrap())
+                .unwrap();
+            assert_eq!(gray.get(b"BM").unwrap().as_name().unwrap(), b"Color");
+            assert_eq!(
+                page.get(b"Group")
+                    .unwrap()
+                    .as_dict()
+                    .unwrap()
+                    .get(b"S")
+                    .unwrap()
+                    .as_name()
+                    .unwrap(),
+                b"Transparency"
+            );
+        }
+    }
+
+    #[test]
+    fn grayscale_mode_runs_after_backend() {
+        // The printpdf backend: the result has the gray cover.
+        let global = PdfGlobal {
+            color_mode: ColorMode::Grayscale,
+            ..PdfGlobal::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let html = dir.path().join("in.html");
+        std::fs::write(&html, "<html><body><p>Gray</p></body></html>").unwrap();
+        let mut conv = PdfConverter::new(global);
+        conv.add_object(PdfObject {
+            page: Some(html.to_str().unwrap().to_string()),
+            ..PdfObject::default()
+        });
+        let pdf = conv.convert().unwrap();
+        let doc = lopdf::Document::load_mem(&pdf).unwrap();
+        for id in doc.get_pages().into_values() {
+            let res = doc.get_page_resources(id).unwrap();
+            let dict = res
+                .0
+                .cloned()
+                .unwrap_or_else(|| doc.get_dictionary(res.1[0]).unwrap().clone());
+            let states = dict.get(b"ExtGState").unwrap().as_dict().unwrap();
+            assert!(states.has(GRAY_STATE));
+        }
     }
 }
