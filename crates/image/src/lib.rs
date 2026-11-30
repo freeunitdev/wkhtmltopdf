@@ -87,6 +87,7 @@ impl Converter for ImageConverter {
                 let mut renderer = ChromeRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
                 renderer.enable_javascript = self.settings.web.enable_javascript;
+                renderer.run_scripts = self.settings.load_page.run_script.clone();
                 renderer
                     .render(&input)
                     .map_err(|e| ConvertError::Render(e.to_string()))?
@@ -94,6 +95,9 @@ impl Converter for ImageConverter {
             RenderBackend::Webkit => {
                 if !self.settings.web.enable_javascript {
                     eprintln!("Warning: -n, --disable-javascript: the webkit engine ignores it");
+                }
+                if !self.settings.load_page.run_script.is_empty() {
+                    eprintln!("Warning: --run-script: the webkit engine ignores it");
                 }
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;

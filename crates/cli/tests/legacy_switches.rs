@@ -323,6 +323,21 @@ fn image_disable_javascript() {
     assert_eq!(image_color(&["-n"]), (255, 255, 255), "-n stops the script");
 }
 
+#[test]
+fn image_run_script() {
+    if !chrome_ready() {
+        return;
+    }
+    let blue = ["--run-script", "document.body.style.background = '#00f'"];
+    assert_eq!(
+        image_color(&blue),
+        (0, 0, 255),
+        "--run-script runs after the page"
+    );
+    let off = ["-n", blue[0], blue[1]];
+    assert_eq!(image_color(&off), (255, 255, 255), "-n stops --run-script");
+}
+
 // ---------------------------------------------------------------------------
 // -g, --grayscale
 // ---------------------------------------------------------------------------

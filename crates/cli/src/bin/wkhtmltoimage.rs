@@ -144,6 +144,10 @@ pub struct Cli {
     #[arg(long = "enable-javascript", overrides_with = "disable_javascript")]
     pub enable_javascript: bool,
 
+    /// Run this additional javascript after the page is done loading (repeatable).
+    #[arg(long, value_name = "js")]
+    pub run_script: Vec<String>,
+
     /// Set log level to: none, error, warn, or info [default: warn].
     #[arg(long, value_name = "level",
           value_parser = ["none", "error", "warn", "info"])]
@@ -241,6 +245,7 @@ fn main() {
     if cli.disable_javascript {
         settings.web.enable_javascript = false;
     }
+    settings.load_page.run_script = cli.run_script;
     for pair in cli.cookie.chunks(2) {
         if pair.len() == 2 {
             settings
@@ -538,6 +543,20 @@ mod tests {
             "out.png",
         ]);
         assert!(cli.disable_javascript);
+    }
+
+    #[test]
+    fn run_script_repeats_in_order() {
+        let cli = parse(&[
+            "wkhtmltoimage",
+            "--run-script",
+            "a()",
+            "--run-script",
+            "b()",
+            "in.html",
+            "out.png",
+        ]);
+        assert_eq!(cli.run_script, ["a()", "b()"]);
     }
 
     #[test]
