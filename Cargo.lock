@@ -2427,6 +2427,7 @@ dependencies = [
  "base64 0.22.1",
  "lopdf 0.42.0",
  "printpdf",
+ "tempfile",
  "thiserror 2.0.21",
  "ureq",
  "wkhtmltopdf-core",

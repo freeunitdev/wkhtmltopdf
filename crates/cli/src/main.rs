@@ -252,7 +252,11 @@ pub struct Cli {
     pub enable_internal_links: bool,
 
     /// Do not allow web pages to run javascript.
-    #[arg(long = "disable-javascript", overrides_with = "enable_javascript")]
+    #[arg(
+        long = "disable-javascript",
+        short = 'n',
+        overrides_with = "enable_javascript"
+    )]
     pub disable_javascript: bool,
 
     /// Do allow web pages to run javascript [default: enabled].
@@ -1247,6 +1251,26 @@ mod tests {
     fn grayscale_flag() {
         let cli = parse(&["wkhtmltopdf", "--grayscale", "in.html", "out.pdf"]);
         assert!(cli.grayscale);
+    }
+
+    #[test]
+    fn grayscale_short_flag() {
+        let cli = parse(&["wkhtmltopdf", "-g", "in.html", "out.pdf"]);
+        assert!(cli.grayscale);
+    }
+
+    #[test]
+    fn disable_javascript_short_flag() {
+        let cli = parse(&["wkhtmltopdf", "-n", "in.html", "out.pdf"]);
+        assert!(cli.disable_javascript);
+        let cli = parse(&[
+            "wkhtmltopdf",
+            "-n",
+            "--enable-javascript",
+            "in.html",
+            "out.pdf",
+        ]);
+        assert!(!cli.disable_javascript);
     }
 
     #[test]
