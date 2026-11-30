@@ -136,6 +136,35 @@ fn user_style_sheet_missing_warns() {
     assert!(pdf_text(&pdf).contains("HIDDENTEXT"));
 }
 
+#[test]
+fn user_style_sheet_server_without_answer_warns() {
+    if !chrome_ready() {
+        return;
+    }
+    // The server accepts the connection and sends nothing.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/user.css", server.local_addr().unwrap());
+    let hold = std::thread::spawn(move || server.accept().map(|(s, _)| s));
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_html(dir.path(), "in.html", PAGE);
+    let out = dir.path().join("out.pdf");
+    let start = std::time::Instant::now();
+    let o = std::process::Command::new(bin())
+        .env("WKHTMLTOPDF_CHROME_TIMEOUT", "3")
+        .env(MARK, mark_value())
+        .args(["--backend", "chrome", "--user-style-sheet", &url])
+        .arg(&input)
+        .arg(&out)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+    assert!(err.contains("Warning: --user-style-sheet"), "{err}");
+    assert!(pdf_text(&out).contains("HIDDENTEXT"));
+    drop(hold.join());
+}
+
 // ---------------------------------------------------------------------------
 // --run-script
 // ---------------------------------------------------------------------------
@@ -254,6 +283,44 @@ fn disable_javascript_keeps_thead() {
     let pages = page_texts(&convert(dir.path(), &["-n"], &input));
     assert!(pages.len() > 1);
     assert!(pages.iter().all(|p| p.contains("HEADROW")), "{pages:?}");
+}
+
+/// Color of the top left pixel of `wkhtmltoimage --backend chrome` output.
+/// The page is white. Its script makes it red.
+fn image_color(args: &[&str]) -> (u8, u8, u8) {
+    let dir = tempfile::tempdir().unwrap();
+    let html = "<html><body style=\"background:#fff\">\
+                <script>document.body.style.background = '#f00';</script>\
+                </body></html>";
+    let input = write_html(dir.path(), "in.html", html);
+    let out = dir.path().join("out.bmp");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_wkhtmltoimage"))
+        .env(MARK, mark_value())
+        .args(["--backend", "chrome", "--format", "bmp"])
+        .args(args)
+        .arg(&input)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // BMP with 24 or 32 bits per pixel: rows go from the bottom, pixels are BGR(A).
+    let b = std::fs::read(&out).unwrap();
+    let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+    let (data, width, height) = (u32_at(10), u32_at(18), u32_at(22));
+    let bytes = usize::from(u16::from_le_bytes([b[28], b[29]]) / 8);
+    assert!(bytes == 3 || bytes == 4, "bits per pixel: {}", bytes * 8);
+    let row = (width * bytes).div_ceil(4) * 4;
+    let i = data + (height - 1) * row;
+    (b[i + 2], b[i + 1], b[i])
+}
+
+#[test]
+fn image_disable_javascript() {
+    if !chrome_ready() {
+        return;
+    }
+    assert_eq!(image_color(&[]), (255, 0, 0), "the script runs");
+    assert_eq!(image_color(&["-n"]), (255, 255, 255), "-n stops the script");
 }
 
 // ---------------------------------------------------------------------------
