@@ -258,6 +258,20 @@ pub const MAX_SHRINK: f64 = 2.0;
 /// Range of the `scale` parameter of `Page.printToPDF`.
 const SCALE_RANGE: (f64, f64) = (0.1, 2.0);
 
+/// Blink repeats `<thead>` and `<tfoot>` on each page only when they have
+/// `break-inside: avoid`. Its user agent style sheet sets this rule only
+/// for `@media print`. With the `screen` media type of wkhtmltopdf 0.12,
+/// the rule is lost, and the table header is printed on page 1 only.
+///
+/// The script adds the rule as the first style of the document. A rule
+/// of the author comes later in the cascade and wins.
+pub const REPEAT_TABLE_HEADERS_JS: &str = "(() => {\
+    const s = document.createElement('style');\
+    s.textContent = 'thead, tfoot { break-inside: avoid; }';\
+    const p = document.head || document.documentElement;\
+    if (p) { p.insertBefore(s, p.firstChild); }\
+})()";
+
 /// Width of the printable area in CSS pixels (96 per inch).
 pub fn printable_width_px(opts: &ChromePdfOptions) -> f64 {
     let paper = if opts.landscape {
@@ -598,6 +612,14 @@ fn print_with_cdp<W: std::io::Write>(
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    if !opts.print_media_type {
+        cdp.call(
+            "Runtime.evaluate",
+            json!({ "expression": REPEAT_TABLE_HEADERS_JS }),
+            s,
+        )?;
     }
 
     let content_width = if opts.smart_shrinking {

@@ -2,9 +2,11 @@
 //!
 //! Each fixture is rendered by the `wkhtmltopdf` binary from `$PATH` (or
 //! `WKHTMLTOPDF_BINARY`) with its default backend. The legacy binary needs
-//! the patched QtWebKit for these tests. The Chromium backend repeats
-//! `<thead>` by itself.  The word boxes on each page come from `pdftotext -bbox`
-//! (poppler-utils).  The tests check two layout faults:
+//! the patched QtWebKit for these tests. For the chrome backend, see
+//! `crates/cli/tests/thead.rs`: Blink repeats `<thead>` only with
+//! `break-inside: avoid`, and the backend adds this rule.  The word boxes
+//! on each page come from `pdftotext -bbox` (poppler-utils).  The tests
+//! check two layout faults:
 //!
 //! * words that overlap on one page (the repeated header painted over cell
 //!   text, or two rows painted at the same place);

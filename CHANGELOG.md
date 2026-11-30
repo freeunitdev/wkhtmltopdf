@@ -40,6 +40,10 @@ v0.14.0 (unreleased)
   `@page { size }` wins over the page switches.
 * A warning is printed if no font with Cyrillic glyphs is installed.
 * Several input files are merged into one valid page tree.
+* `<thead>` and `<tfoot>` are repeated on each page, as in 0.12, also
+  with the `screen` media type.  An author rule for `break-inside` wins.
+* Other 0.12 switches (for example `--user-style-sheet`, `--run-script`,
+  `-n`, `-g`) have no effect with the `chrome` engine yet.
 
 ### Changes
 * Crates updated for RustSec advisories (`lopdf` 0.42).
