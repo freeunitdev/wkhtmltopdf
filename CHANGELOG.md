@@ -1,4 +1,4 @@
-v0.14.0 (unreleased)
+v0.14.0 (2026-11-30)
 --------------------
 **freeunitdev fork: Debian 13 build, legacy code split**
 
