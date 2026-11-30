@@ -51,6 +51,8 @@ v0.14.0 (unreleased)
 * `--run-script` runs after the load, before `--javascript-delay` and
   `--window-status`, in the order of the switches.  An error in a script
   is a warning.  With `-n`, the scripts do not run, as in 0.12.
+  `wkhtmltoimage` accepts `--run-script` again.  Its `webkit` engine
+  ignores the switch with a warning.
 * `--user-style-sheet` accepts a path, a `file://` URL or an `http(s)://`
   URL.  The style sheet has the cascade of a user style sheet: a normal
   author rule wins, an `!important` rule of the style sheet wins over an

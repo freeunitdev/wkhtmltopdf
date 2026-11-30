@@ -87,6 +87,9 @@ pub struct ChromeRenderer {
     pub no_sandbox: bool,
     /// Whether the scripts of the page run. `false` for `-n`.
     pub enable_javascript: bool,
+    /// Scripts to run after the page loads (`--run-script`), in order.
+    /// With `enable_javascript = false`, they do not run, as in 0.12.
+    pub run_scripts: Vec<String>,
 }
 
 impl ChromeRenderer {
@@ -95,27 +98,23 @@ impl ChromeRenderer {
             js_delay: 200,
             no_sandbox: false,
             enable_javascript: true,
+            run_scripts: Vec::new(),
         }
     }
 }
 
 impl ChromeRenderer {
-    /// PNG of the page with the scripts of the page turned off. With
-    /// `--blink-settings=scriptEnabled=false`, `--screenshot` of Chromium
-    /// writes no file. So this path uses the DevTools protocol, as the PDF
-    /// output does.
-    fn screenshot_without_scripts(
-        &self,
-        chrome: &Path,
-        url: &str,
-    ) -> Result<RenderedPage, RenderError> {
+    /// PNG of the page through the DevTools protocol, as the PDF output
+    /// does. The `--screenshot` switch of Chromium cannot run `--run-script`.
+    /// With `--blink-settings=scriptEnabled=false`, it writes no file.
+    fn screenshot_by_cdp(&self, chrome: &Path, url: &str) -> Result<RenderedPage, RenderError> {
         let opts = ChromePdfOptions {
             no_sandbox: self.no_sandbox,
             ..ChromePdfOptions::default()
         };
         let deadline = Instant::now() + opts.timeout;
         let (mut browser, mut cdp) = launch(chrome, &opts, deadline)?;
-        let result = screenshot_with_cdp(&mut cdp, url, self.js_delay, deadline);
+        let result = screenshot_with_cdp(&mut cdp, url, self, deadline);
         let bytes = finish(&mut browser, &mut cdp, result)?;
         Ok(RenderedPage {
             bytes,
@@ -124,11 +123,11 @@ impl ChromeRenderer {
     }
 }
 
-/// Run the CDP commands for a 1280×960 PNG of `url` without page scripts.
+/// Run the CDP commands for a 1280×960 PNG of `url`.
 fn screenshot_with_cdp<W: std::io::Write>(
     cdp: &mut CdpClient<W>,
     url: &str,
-    js_delay: u32,
+    r: &ChromeRenderer,
     deadline: Instant,
 ) -> Result<Vec<u8>, CdpError> {
     let session = attach_page(cdp)?;
@@ -139,11 +138,13 @@ fn screenshot_with_cdp<W: std::io::Write>(
         json!({ "enabled": true }),
         s,
     )?;
-    cdp.call(
-        "Emulation.setScriptExecutionDisabled",
-        json!({ "value": true }),
-        s,
-    )?;
+    if !r.enable_javascript {
+        cdp.call(
+            "Emulation.setScriptExecutionDisabled",
+            json!({ "value": true }),
+            s,
+        )?;
+    }
     // The window size of the `--screenshot` path.
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
@@ -151,7 +152,12 @@ fn screenshot_with_cdp<W: std::io::Write>(
         s,
     )?;
     navigate(cdp, url, s)?;
-    let delay = Duration::from_millis(js_delay as u64);
+    if r.enable_javascript {
+        for script in &r.run_scripts {
+            evaluate(cdp, script, s, "--run-script")?;
+        }
+    }
+    let delay = Duration::from_millis(r.js_delay as u64);
     std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
     let shot = cdp.call("Page.captureScreenshot", json!({ "format": "png" }), s)?;
     let data = shot["data"]
@@ -172,8 +178,8 @@ impl Renderer for ChromeRenderer {
     fn render(&self, input: &HtmlInput) -> Result<RenderedPage, RenderError> {
         let chrome = find_chrome()?;
         let url = input.to_url_string();
-        if !self.enable_javascript {
-            return self.screenshot_without_scripts(&chrome, &url);
+        if !self.enable_javascript || !self.run_scripts.is_empty() {
+            return self.screenshot_by_cdp(&chrome, &url);
         }
 
         let tmp_dir = tempfile::tempdir()
