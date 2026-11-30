@@ -18,6 +18,22 @@ Each release has these files:
 | macOS | `wkhtmltopdf-macos`, `wkhtmltoimage-macos` |
 | Windows | `wkhtmltopdf-windows.exe`, `wkhtmltoimage-windows.exe` |
 
+Each release also has `.deb` packages for amd64:
+
+| Distribution | File |
+|---|---|
+| Debian 13 (trixie) | `wkhtmltopdf_VERSION_debian13_amd64.deb` |
+| Ubuntu 24.04 | `wkhtmltopdf_VERSION_ubuntu24.04_amd64.deb` |
+| Ubuntu 26.04 | `wkhtmltopdf_VERSION_ubuntu26.04_amd64.deb` |
+
+The packages put the binaries in `/usr/bin` and recommend `chromium`.
+To build the Debian 13 package on a local host, run this command from the
+repository root. The package goes to `dist/`.
+
+```bash
+docker build -f packaging/deb/Dockerfile --output dist .
+```
+
 The `chrome` engine needs Chromium or Google Chrome on the host.
 Set `CHROME_PATH` when the browser is not in `$PATH`.
 

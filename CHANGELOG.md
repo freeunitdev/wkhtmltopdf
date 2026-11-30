@@ -13,8 +13,11 @@ v0.14.0 (unreleased)
 * `wkhtmltopdf_version()` and `wkhtmltoimage_version()` return the crate
   version (`"0.14.0"`).  In 0.13.0 they returned `"0.12.6"`.
 * The release has `.deb` packages only for the two latest Ubuntu LTS
-  releases (24.04 and 26.04).  The Ubuntu 22.04 and 25.04 packages are
-  removed.  The Linux binaries are built on Ubuntu 24.04.
+  releases (24.04 and 26.04) and for Debian 13.  The Ubuntu 22.04 and 25.04
+  packages are removed.  The Linux binaries are built on Ubuntu 24.04.  The
+  Debian 13 package is built in Debian 13 (`packaging/deb/Dockerfile`).
+* The `.deb` packages have a `Depends` field (`libc6`, `libgcc-s1`) and
+  recommend `chromium`.  The files in the packages belong to root.
 
 ### `chrome` engine
 * Chromium is driven through the DevTools protocol over a pipe

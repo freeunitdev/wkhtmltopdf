@@ -129,25 +129,28 @@ jobs:
           path: dist/
       - name: Build .deb package
         run: |
-          VERSION="$(tr -d '[:space:]' < VERSION)"
-          PKG=wkhtmltopdf_${VERSION}_ubuntu${{ matrix.ubuntu }}_amd64
-          mkdir -p ${PKG}/usr/bin ${PKG}/DEBIAN
-          cp dist/wkhtmltopdf-linux-x86_64 ${PKG}/usr/bin/wkhtmltopdf
-          cp dist/wkhtmltoimage-linux-x86_64 ${PKG}/usr/bin/wkhtmltoimage
-          chmod 755 ${PKG}/usr/bin/wkhtmltopdf ${PKG}/usr/bin/wkhtmltoimage
-          cat > ${PKG}/DEBIAN/control <<EOF
-          Package: wkhtmltopdf
-          Version: ${VERSION}
-          Architecture: amd64
-          Maintainer: wkhtmltopdf contributors
-          Description: Command-line tool to render HTML into PDF and various image formats
-          EOF
-          dpkg-deb --build ${PKG}
-          mv ${PKG}.deb dist/
+          packaging/deb/build-deb.sh ubuntu${{ matrix.ubuntu }} \
+            dist/wkhtmltopdf-linux-x86_64 dist/wkhtmltoimage-linux-x86_64 dist
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: deb-ubuntu${{ matrix.ubuntu }}
+          path: dist/*.deb
+
+  package-deb-debian:
+    name: Package .deb (Debian 13)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      # The binaries are built in Debian 13, so they use the libraries of Debian 13.
+      # The same command builds the package on a local host.
+      - name: Build .deb package in Debian 13
+        run: docker build -f packaging/deb/Dockerfile --output dist .
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deb-debian13
           path: dist/*.deb
 
   publish-release:
@@ -159,6 +162,7 @@ jobs:
       - build-macos
       - build-windows
       - package-deb
+      - package-deb-debian
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -172,4 +176,4 @@ jobs:
             artifacts/linux-aarch64/*
             artifacts/macos/*
             artifacts/windows/*
-            artifacts/deb-ubuntu*/*.deb
+            artifacts/deb-*/*.deb
